@@ -11,7 +11,23 @@ async function run(browser, name, width, height, pwa, index) {
   const shot=async label=>{
     if(width===390 && pwa) await page.screenshot({path:'proof/'+name+'-'+label+'.png'});
   };
+  if(index===0){
+    await page.route('**/api/summary?*',async route=>{
+      const response=await route.fetch();
+      const data=await response.json();
+      data.settings.tank_capacity_l='';
+      data.fuel_estimate=null;
+      await route.fulfill({response,json:data});
+    },{times:1});
+  }
   await page.goto('http://127.0.0.1:8971');
+  if(index===0){
+    await el('#capacityLink').click();
+    await el('#setTankCapacity').waitFor();
+    assert.equal(await el('#setTankCapacity').inputValue(),'');
+    await el('#setTankCapacity').fill('50');
+    await page.getByText('Instellingen opslaan',{exact:true}).click();
+  }
   await page.waitForFunction(()=>document.querySelector('#tankEstimate').textContent.includes('L ('));
   await shot('dashboard');
   const tab=el('.bottom-nav [data-view="fuel"]');
@@ -33,6 +49,11 @@ async function run(browser, name, width, height, pwa, index) {
   };
   assert.equal(await el('#fuelCamera').getAttribute('capture'),'environment');
   await el('#fuelStation').fill('Teststation');
+  const cancelled=page.waitForEvent('filechooser');
+  await el('#scanFuel').click();
+  await (await cancelled).setFiles([]);
+  assert(!await el('#fuelPrompt').isVisible());
+  assert.equal(await el('#fuelStation').inputValue(),'Teststation');
   await scan();
   await shot('koppelen');
   await el('#fuelPrompt').getByText('Nee').click();
@@ -52,6 +73,13 @@ async function run(browser, name, width, height, pwa, index) {
   await scan();
   await el('#fuelPrompt').getByText('Ja').click();
   await page.getByText(/Bon klaar/).waitFor();
+  if(index===0){
+    await page.route('**/api/fuel',route=>route.fulfill({status:503,json:{error:'Testfout'}}),{times:1});
+    await el('#fuelSaveButton').click();
+    await page.getByText('Testfout',{exact:true}).waitFor();
+    assert(await el('#fuelModal').isVisible());
+    assert.equal(await rows.count(),before);
+  }
   await el('#fuelSaveButton').evaluate(b=>{b.click();b.click()});
   await rows.nth(before).waitFor();
   await page.reload();

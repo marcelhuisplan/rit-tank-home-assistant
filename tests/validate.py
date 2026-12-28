@@ -2,7 +2,6 @@
 import base64
 import io
 import sys
-import tempfile
 from pathlib import Path
 from unittest.mock import patch
 from PIL import Image
@@ -56,7 +55,13 @@ assert app.full_tank_cycles(app.rows_events())[-1]['liters'] == 30
 fill(2600, 6, 30)
 assert app.summary()['fuel_outlier']
 check(50,833)
-with patch.object(app,'audit',side_effect=ValueError('test')):
+original_audit = app.audit
+def fail_after_photo(action, *args, **kwargs):
+    if action == 'receipt':
+        raise ValueError('test')
+    return original_audit(action, *args, **kwargs)
+
+with patch.object(app, 'audit', side_effect=fail_after_photo):
     try:
         fill(2700, 7, receipt_data_url=photo)
     except ValueError as error:
