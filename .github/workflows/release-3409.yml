@@ -1,0 +1,30 @@
+name: Publiceer Rit en Tank 34.09
+on:
+  push:
+    branches: [main]
+    paths: ['rit_tank/config.yaml']
+permissions:
+  contents: write
+jobs:
+  release:
+    if: github.repository == 'marcelhuisplan/rit-tank-home-assistant'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pakket samenstellen en teruggelezen bestanden controleren
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          grep -qx "version: '34.09'" rit_tank/config.yaml || exit 0
+          grep -qx "APP_VERSION = '34.09'" rit_tank/app.py
+          package=rit-tank-34.09.zip
+          git archive --format=zip -o "$package" HEAD repository.yaml rit_tank
+          unzip -t "$package"
+          sha256sum "$package" > "$package.sha256"
+          gh release create v34.09 --draft --target "$GITHUB_SHA" --title "Rit & Tank 34.09 — Tanken en tankbonnen" --notes "Tankoverzicht na sluiten, betere uitleg van de actieradius en Scan tankbon met bevestiging." "$package" "$package.sha256"
+          gh release download v34.09 -D teruggelezen
+          cmp "$package" "teruggelezen/$package"
+          gh release edit v34.09 --draft=false --latest

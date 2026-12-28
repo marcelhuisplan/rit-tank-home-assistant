@@ -11,6 +11,15 @@ def _date(value: str) -> date:
     return date.fromisoformat(str(value)[:10])
 
 
+def range_cycles(cycles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Only estimate range from cycles within a factor two of the vehicle median."""
+    from statistics import median
+    if len(cycles) < 3:
+        return cycles
+    typical = median(c['liters'] / c['km'] for c in cycles)
+    return [c for c in cycles if typical / 2 <= c['liters'] / c['km'] <= typical * 2]
+
+
 def fuel_estimate(rows: list[dict[str, Any]], cycles: list[dict[str, Any]],
                   capacity: float | None) -> dict[str, float] | None:
     """Estimate from the last trusted full fill, including subsequent partial fills."""

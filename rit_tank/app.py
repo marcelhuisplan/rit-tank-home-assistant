@@ -52,7 +52,7 @@ def administration_serialized(function):
             return function(*args, **kwargs)
     return wrapped
 
-APP_VERSION = '34.08'
+APP_VERSION = '34.09'
 SESSION_COOKIE = 'rit_tank_session'
 LOGIN_LOCK = threading.RLock()
 BACKUP_LOCK = threading.Lock()
@@ -373,6 +373,7 @@ def init_db() -> None:
             ('source_kind', 'TEXT'),
             ('business_trip_stop_id', 'INTEGER'),
             ('receipt_path', 'TEXT'),
+            ('fuel_submission', 'TEXT'),
             ('receipt_archive_id', 'INTEGER'),
             ('kilometer_conflict', 'INTEGER NOT NULL DEFAULT 0'),
             ('fuel_address', 'TEXT')
@@ -1023,6 +1024,7 @@ def rows_events() -> list[dict[str, Any]]:
                 bool(prev.get('kilometer_conflict')) or odo < float(prev['odometer'])
             )
         )
+        row.pop('fuel_submission', None)
         row['distance_unreliable'] = unreliable
         row['delta_km'] = (odo - float(prev['odometer'])) if prev is not None and not unreliable else 0.0
         row['cost'] = (float(row['liters'] or 0) * float(row['price_per_liter'] or 0)) if row['type'] == 'fuel' else 0.0
@@ -1167,6 +1169,20 @@ def add_fuel(payload: dict[str, Any]) -> dict[str, Any]:
     fuel_address = ' '.join(str(payload.get('fuel_address') or '').split())[:220]
 
     with DB_LOCK, db() as con:
+        submission = payload.get('submission')
+        if submission:
+            if not isinstance(submission, str) or not re.fullmatch('[a-f0-9]{32}', submission):
+                raise ValueError('Ongeldige formuliercode.')
+            signature = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+            existing = con.execute(
+                'SELECT * FROM events WHERE fuel_submission LIKE ?', (submission + ':%',)
+            ).fetchone()
+            if existing:
+                if existing['fuel_submission'] != submission + ':' + signature:
+                    raise ValueError('Al opgeslagen. Sluit het formulier en controleer de tankbeurt.')
+                return dict(ok=True, id=existing['id'], cost=round(liters * price, 2),
+                            receipt=bool(existing['receipt_path']),
+                            kilometer_conflict=bool(existing['kilometer_conflict']))
         hard_error = _fuel_odometer_hard_error(created, odo)
         if hard_error:
             raise ValueError(hard_error)
@@ -1227,18 +1243,25 @@ def add_fuel(payload: dict[str, Any]) -> dict[str, Any]:
                      ('Tankbeurt bij ' + (station or 'onbekend tankstation'))[:200],
                      rid, rid, segment, 'fuel-stop'),
                 )
-        receipt_name = save_receipt_data(str(payload.get('receipt_data_url') or ''), rid)
-        if receipt_name:
-            con.execute('UPDATE events SET receipt_path=? WHERE id=?', (receipt_name, rid))
+        if submission:
+            con.execute('UPDATE events SET fuel_submission=? WHERE id=?',
+                        (submission + ':' + signature, rid))
         audit('create', 'fuel', rid, {
             'odometer': odo, 'liters': liters, 'price_per_liter': price,
             'station': station or place_id, 'fuel_address': fuel_address,
             'kilometer_conflict': bool(conflicts),
             'conflicts': conflicts,
         }, con=con)
-        if receipt_name:
-            audit('receipt', 'fuel', rid, {'file': receipt_name}, con=con)
-        con.commit()
+        receipt_name = save_receipt_data(str(payload.get('receipt_data_url') or ''), rid)
+        try:
+            if receipt_name:
+                con.execute('UPDATE events SET receipt_path=? WHERE id=?', (receipt_name, rid))
+                audit('receipt', 'fuel', rid, {'file': receipt_name}, con=con)
+            con.commit()
+        except Exception:
+            if receipt_name:
+                (RECEIPT_DIR / receipt_name).unlink(missing_ok=True)
+            raise
     publish_sensors_async()
     return {'ok': True, 'id': rid, 'cost': round(liters * price, 2),
             'receipt': bool(receipt_name), 'kilometer_conflict': bool(conflicts)}
@@ -1539,7 +1562,14 @@ def save_receipt_data(data_url: str, event_id: int) -> str | None:
     ext={'image/jpeg':'.jpg','image/png':'.png','image/webp':'.webp','image/heic':'.heic','image/heif':'.heif'}[mime]
     RECEIPT_DIR.mkdir(parents=True,exist_ok=True)
     path=RECEIPT_DIR/f'fuel_{event_id}{ext}'
-    path.write_bytes(raw)
+    with tempfile.NamedTemporaryFile(dir=RECEIPT_DIR, delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            handle.write(raw)
+            handle.flush()
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
     return path.name
 
 
@@ -2611,8 +2641,20 @@ def summary(period: str = 'month', finance_month: str | None = None) -> dict[str
     latest_fuel = next((r for r in reversed(rows) if r['type'] == 'fuel'), None)
     cycles = full_tank_cycles(rows)
     full_avg = full_tank_period_average(period, rows)
+    capacity = to_float(settings.get('tank_capacity_l'))
+    trusted = smart_insights.range_cycles(cycles)
+    estimate = smart_insights.fuel_estimate(rows, trusted, capacity)
     odo = current_odometer(rows)
     latest_full = next((r for r in reversed(rows) if r['type'] == 'fuel' and int(r.get('full_tank') or 0) and not r.get('kilometer_conflict')), None)
+    reason = ''
+    if not capacity:
+        reason = 'Vul de tankinhoud in bij Instellingen'
+    elif latest_full is None:
+        reason = 'Registreer een volle tank zonder kilometerconflict.'
+    elif not trusted:
+        reason = 'Een volledige tankcyclus met geldige afstand ontbreekt.'
+    elif estimate is None:
+        reason = 'Controleer de kilometerstanden en deelbeurten sinds de volle tank.'
     standalone = standalone_config()
     oil_insight, finances = live_smart_insights(cycles, settings, odo, finance_month)
     since_full_km = None
@@ -2629,7 +2671,10 @@ def summary(period: str = 'month', finance_month: str | None = None) -> dict[str
             'standalone_ready': standalone['ready'],
             'backup': backup_status(),
         },
-        'fuel_estimate': smart_insights.fuel_estimate(rows, cycles, to_float(settings.get('tank_capacity_l'))),
+        'fuel_estimate': estimate,
+        'fuel_reason': reason,
+        'fuel_history': enrich_recent([r for r in rows if r['type'] == 'fuel'], len(rows)),
+        'fuel_outlier': bool(cycles and cycles[-1] not in trusted),
         'oil_insight': oil_insight,
         'monthly_finance': finances['monthly'],
         'annual_finance': finances['year'],
@@ -2952,6 +2997,22 @@ html{background:#050b0a}body{background:radial-gradient(circle at 50% -12%,rgba(
 #fuelModal #fuelDate,#fuelModal #fuelStation,#fuelModal #fuelNote{min-height:56px;font-size:16px;background:#0e1216;color:white;border:1px solid #34404a;border-radius:14px;padding:12px}
 #fuelModal .fuel-date-next{width:100%;min-height:48px;margin-top:10px;touch-action:manipulation}
 #fuelModal #fuelSaveButton{min-height:58px}
+#scanFuel{background:#c71e31;color:white;border:1px solid #ff6977;width:100%;min-height:58px;margin:12px 0;font-size:18px;font-weight:800;border-radius:16px}
+#fuelPrompt{color:white;background:#10332b;border:1px solid #47d9bc;border-radius:20px;text-align:center;padding:24px}
+#fuelPrompt::backdrop{background:#000a}
+#fuelPrompt button{display:inline-block;min-width:90px;min-height:48px;margin:4px}
+#fuelPrompt button:first-of-type{background:var(--accent,#43edc4);color:#071914}
+body.fuel-view .overview-intro{min-height:0}
+body.fuel-view .overview-intro>.hero,body.fuel-view .dashboard-actions,
+body.fuel-view .app>.action-row,body.fuel-view .app>.tabs,
+body.fuel-view .smart-insight-grid{display:none}
+#view-fuel .linkbtn{margin-block:8px}
+#fuelHistory .event-actions a{margin:0}
+#fuelHistory .event{grid-template-columns:38px minmax(0,1fr);overflow-wrap:anywhere}
+#fuelHistory .right{grid-column:1/-1;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px}
+#fuelHistory .event-actions{display:flex;flex-wrap:wrap}
+#capacityLink{white-space:normal;text-align:left;font-size:13px}
+#tankTrack[hidden],#tankRange[hidden],#capacityLink[hidden]{display:none}
 @media(min-width:768px){#fuelModal .fuel-number{height:80px;font-size:40px}}
 #oilHistoryCard .oil-hint{color:var(--muted);font-size:12px;line-height:1.5;margin:5px 0 12px}#oilHistoryCard .event-actions{display:flex;gap:6px}#oilHistoryCard button{min-height:44px;touch-action:manipulation}#oilHistoryModal input,#oilHistoryModal select,#oilHistoryModal textarea{min-height:52px;font-size:16px}#oilHistoryModal .sheet{max-height:calc(100dvh - env(safe-area-inset-top) - 12px);overflow-y:auto;padding-bottom:calc(20px + env(safe-area-inset-bottom))}#oilHistoryModal #oilHistoryError{color:#ffabb4;font-size:13px}#oilHistoryModal .sheethead{position:sticky;top:0;z-index:5;background:#14191e;padding-bottom:10px}#oilHistoryModal .close{flex:0 0 48px;min-width:48px;min-height:48px;background:#50eec7;color:#05251d;border:0;border-radius:14px;font-size:27px;font-weight:900;touch-action:manipulation}
 body.oil-view .overview-intro>.hero,body.oil-view .dashboard-actions,body.oil-view .app>.action-row,body.oil-view .app>.tabs{display:none}
@@ -3063,6 +3124,7 @@ body.oil-view .overview-intro { min-height: 0 }
     <div class="vehicle-gauge"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21V3h11v18M2 21h15M7 6h5v6H7zM15 8h2l2 3v6a1.5 1.5 0 0 0 3 0v-5l-3-3"/></svg><div>
       <div class="gauge-heading"><strong>Brandstof in tank</strong><span id="tankEstimate"></span></div>
       <div class="gauge-track" id="tankTrack" aria-hidden="true"><i class="gauge-fill"></i></div>
+      <button hidden class="linkbtn" id="capacityLink" onclick="editCapacity()">Vul de tankinhoud in bij Instellingen</button>
       <small id="tankRange">Onvoldoende gegevens voor schatting</small>
     </div></div>
     <div class="vehicle-gauge oil"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2C9 6 4 12 4 16a8 8 0 0 0 16 0c0-4-5-10-8-14Z"/><path d="M8 16a4 4 0 0 0 4 4"/></svg><div>
@@ -3148,6 +3210,14 @@ body.oil-view .overview-intro { min-height: 0 }
     </section>
   </div>
 
+  <div class="view" id="view-fuel">
+    <section class="card">
+      <h2>Tankbeurten</h2>
+      <button class="save" onclick="openFuel()">Nieuwe tankbeurt</button>
+      <button class="linkbtn" onclick="openReceiptArchive()">Bonnenarchief</button>
+      <div class="history" id="fuelHistory"></div>
+    </section>
+  </div>
   <div class="view" id="view-business">
     <section class="biz-hero" id="bizHero"><div class="eyebrow">RITTENREGISTRATIE · FISCALE MODUS</div><h3 id="bizHeroTitle">Geen actieve rit</h3><p id="bizHeroInfo">Start een rit en leg bij ieder adres je actuele locatie en kilometerstand vast.</p><div id="bizHeroActions"></div></section>
     <div class="period-title"><h3>Zakelijk · <span id="bizPeriodLabel">deze maand</span></h3><span id="bizTripCount"></span></div>
@@ -3168,7 +3238,7 @@ body.oil-view .overview-intro { min-height: 0 }
 <nav class="bottom-nav" aria-label="Hoofdnavigatie">
   <button class="nav-item view-tab active" data-view="auto"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 11.5 12 4l9 7.5V21h-6v-6H9v6H3v-9.5Z"/></svg><span>Overzicht</span></button>
   <button class="nav-item view-tab" data-view="business"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 3h14v18H5zM8 7h8M8 11h8M8 15h5"/></svg><span>Ritten</span></button>
-  <button class="nav-item" onclick="openFuel()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 21V4h10v17M3 21h14M7 7h6v5H7zM15 8h2l2 2v7a2 2 0 0 0 4 0v-5l-2-2"/></svg><span>Tanken</span></button>
+  <button class="nav-item view-tab" data-view="fuel"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 21V4h10v17M3 21h14M7 7h6v5H7zM15 8h2l2 2v7a2 2 0 0 0 4 0v-5l-2-2"/></svg><span>Tanken</span></button>
   <button class="nav-item view-tab" data-view="oil"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3C10 6 5 11 5 15a7 7 0 0 0 14 0c0-4-5-9-7-12Z"/><path d="M8 15a4 4 0 0 0 4 4"/></svg><span>Olie</span></button>
   <button class="nav-item" onclick="openSettings()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 1 1-14 0 7 7 0 0 1 14 0ZM12 2v3m0 14v3M2 12h3m14 0h3"/></svg><span>Meer</span></button>
 </nav>
@@ -3187,8 +3257,15 @@ body.oil-view .overview-intro { min-height: 0 }
   <div class="field"><label for="fuelAddress">Tankstationadres (straat, huisnummer, plaats; postcode indien beschikbaar)</label><input id="fuelAddress" maxlength="220" enterkeyhint="next" onkeydown="fuelAdvance(event,'fuelNote')" placeholder="Straat 12, 1234 AB Plaats" autocomplete="street-address"><small>Controleer straat, huisnummer en plaats. Onbekende gegevens worden niet ingevuld; corrigeer zo nodig bij de rit.</small></div>
   <div class="guide-section" id="fuelStepFinish"><div class="guide-head"><span class="step-badge">5</span><b>Afronden</b><small>Controleer en sla op</small></div><div class="toggle" style="margin-top:0"><div><b>Volgetankt</b><div style="color:var(--muted);font-size:11px">Nodig voor betrouwbaar werkelijk verbruik</div></div><label class="switch"><input id="fuelFull" type="checkbox" checked><span class="slider"></span></label></div><div class="field"><label>Notitie (optioneel)</label><input id="fuelNote" maxlength="200" enterkeyhint="next" onkeydown="fuelAdvance(event,'fuelDate')" placeholder="Bijv. snelweg, vakantie..."></div></div>
   <div class="guide-section guide-date" id="fuelStepDate"><div class="guide-head"><span class="step-badge">6</span><b>Datum & tijd</b><small>Staat standaard op nu; wijzig zo nodig</small></div><div class="field" style="margin-top:0"><label for="fuelDate">Datum & tijd van deze tankbeurt</label><input id="fuelDate" type="datetime-local" enterkeyhint="done" onkeydown="fuelAdvance(event)"></div></div>
+  <input hidden id="fuelCamera" type="file" accept="image/*" capture="environment">
+  <button type="button" id="scanFuel" onclick="$('fuelCamera').click()">Scan tankbon</button>
+  <div id="scanStatus" role="status"></div>
+  <dialog id="fuelPrompt" aria-labelledby="fuelQuestion">
+    <h3 id="fuelQuestion">Tankbon koppelen?</h3>
+    <button class="linkbtn" onclick="chooseFuelPhoto(true)">Ja</button>
+    <button class="linkbtn" onclick="chooseFuelPhoto(false)">Nee</button>
+  </dialog>
   <button class="save" type="button" id="fuelSaveButton" onclick="saveFuel()">Tankbeurt opslaan</button><div id="fuelConflictWarning" hidden role="alert" style="margin-top:14px;padding:14px;border:2px solid #b97517;border-radius:12px;background:#fff4db;color:#37260b"><strong>⚠️ Kilometerconflict — historische tankbon</strong><p>De ingevoerde kilometerstand botst met de volgende registratie(s):</p><ul id="fuelConflictDetails" style="padding-left:22px"></ul><p>Je kunt deze tankbon bewust opslaan. Hij wordt gemarkeerd als kilometerconflict; onbetrouwbare afstanden en verbruikscycli worden niet meegerekend. De actuele tellerstand verandert niet.</p><button class="save" type="button" onclick="saveFuelConfirmed()">Ja, ondanks kilometerconflict opslaan</button><button class="linkbtn" type="button" onclick="clearFuelConflictWarning()">Terug naar tankbon</button></div>
-<div class="guide-section" id="fuelStepScan"><button type="button" class="scan-card" onclick="openReceiptArchive()">📷 <b>Tankbon scannen</b></button><p>Bon apart bewaren als PDF; vult geen tankgegevens in.</p><button type="button" class="linkbtn" onclick="openReceiptArchive()">🗂️ Bonnenarchief</button></div>
 </div></div>
 
 <div class="modal" id="kmModal"><div class="sheet"><div class="grab"></div><div class="sheethead"><h2>🛣️ Kilometerstand</h2><button class="close" onclick="closeModal('kmModal')">✕</button></div><input id="kmOdo" type="hidden"><div class="guide-section active" id="kmStepOdo"><div class="guide-head"><span class="step-badge">1</span><b>Nieuwe kilometerstand</b><small>Laatste stand is vooringesteld</small></div><div class="odo-wheelbox" id="kmOdoWheels"></div><div class="odo-live"><b id="kmOdoDisplay">—</b><span>km</span></div><div class="odo-last" id="kmOdoLast"></div><button class="guide-next" type="button" onclick="guideTo('kmStepRest')">Verder →</button></div><div class="guide-section" id="kmStepRest"><div class="field" style="margin-top:0"><label>Datum & tijd</label><input id="kmDate" type="datetime-local"></div><div class="field"><label>Notitie (optioneel)</label><input id="kmNote" maxlength="200" placeholder="Bijv. thuiskomst, zakelijke rit..."></div><button class="save" onclick="saveKm()">Kilometerstand opslaan</button></div></div></div>
@@ -3356,7 +3433,7 @@ function money(n){let c=DATA?.settings?.currency||'€';return n===null||n===und
 function kmPerLiter(f){const km=Number(f?.km),liters=Number(f?.liters);return f?.l100==null||!Number.isFinite(km)||!Number.isFinite(liters)||km<=0||liters<=0?'—':`1 : ${fmt(km/liters,1)}`}
 function localInputNow(){let d=new Date();d.setMinutes(d.getMinutes()-d.getTimezoneOffset());return d.toISOString().slice(0,16)}
 function toast(msg,error=false){let t=$('toast');t.textContent=msg;t.className='toast show'+(error?' error':'');setTimeout(()=>t.className='toast',3300)}
-let modalScrollY=0;function lockModalScroll(){if(document.body.classList.contains('modal-open'))return;modalScrollY=window.scrollY;document.body.style.top=`-${modalScrollY}px`;document.body.classList.add('modal-open')}function unlockModalScroll(){if(document.querySelector('.modal.show'))return;let scrollY=modalScrollY;document.body.classList.remove('modal-open');document.body.style.top='';modalScrollY=0;window.scrollTo(0,scrollY)}function closeModal(id){if(id==='tripModal'){clearTimeout(TRIP_HOUSE_TIMER);++TRIP_HOUSE_REQUEST;++TRIP_ADDRESS_REQUEST;++TRIP_ROUTE_PREVIEW_REQUEST;TRIP_STREET_CONTEXT='';}if(id==='assistantModal')openAssistantComplete.request=(openAssistantComplete.request||0)+1;if(['tripModal','assistantModal','distanceModal'].includes(id)){PHYSICAL_PENDING=null;++PHYSICAL_GENERATION;}$(id).classList.remove('show');unlockModalScroll()} function openModal(id){lockModalScroll();$(id).classList.add('show');let sh=$(id).querySelector('.sheet');if(sh)sh.scrollTop=0}
+let modalScrollY=0;function lockModalScroll(){if(document.body.classList.contains('modal-open'))return;modalScrollY=window.scrollY;document.body.style.top=`-${modalScrollY}px`;document.body.classList.add('modal-open')}function unlockModalScroll(){if(document.querySelector('.modal.show'))return;let scrollY=modalScrollY;document.body.classList.remove('modal-open');document.body.style.top='';modalScrollY=0;window.scrollTo(0,scrollY)}function closeModal(id){if(id==='fuelModal'){if(fuelDraft?.saving)return;resetFuelPhoto()}if(id==='tripModal'){clearTimeout(TRIP_HOUSE_TIMER);++TRIP_HOUSE_REQUEST;++TRIP_ADDRESS_REQUEST;++TRIP_ROUTE_PREVIEW_REQUEST;TRIP_STREET_CONTEXT='';}if(id==='assistantModal')openAssistantComplete.request=(openAssistantComplete.request||0)+1;if(['tripModal','assistantModal','distanceModal'].includes(id)){PHYSICAL_PENDING=null;++PHYSICAL_GENERATION;}$(id).classList.remove('show');unlockModalScroll()} function openModal(id){lockModalScroll();$(id).classList.add('show');let sh=$(id).querySelector('.sheet');if(sh)sh.scrollTop=0}
 let GUIDE_TIMER=null;
 function guideTo(id,delay=80){clearTimeout(GUIDE_TIMER);GUIDE_TIMER=setTimeout(()=>{let el=$(id);if(!el)return;let modal=el.closest('.modal');if(modal&&!modal.classList.contains('show'))return;if(modal)modal.querySelectorAll('.guide-section').forEach(x=>x.classList.toggle('active',x===el));let sheet=el.closest('.sheet');if(sheet){let top=el.getBoundingClientRect().top-sheet.getBoundingClientRect().top+sheet.scrollTop-24;sheet.scrollTo({top:Math.max(0,top),behavior:'smooth'})}else el.scrollIntoView({behavior:'smooth',block:'center'})},delay)}
 let FINANCE_MONTH = null;
@@ -3380,6 +3457,11 @@ function setVehicleGauge(id, percent, tone) {
   track.dataset.tone = tone;
   track.firstElementChild.style.width = (percent == null ? 0 : Math.max(0, Math.min(100, percent))) + '%';
 }
+async function editCapacity(){
+  await openSettings();
+  $('setTankCapacity').scrollIntoView({block:'center'});
+  $('setTankCapacity').focus();
+}
 function renderVehicleDashboard() {
   const fuel = DATA.fuel_estimate;
   const oil = DATA.oil_insight || {};
@@ -3389,7 +3471,14 @@ function renderVehicleDashboard() {
   let fuelTone = 'unknown';
   if (fuel) fuelTone = fuel.percent <= 10 ? 'red' : fuel.percent <= 25 ? 'orange' : 'green';
   const fuelNotice = fuelTone === 'red' ? ' · Bijna leeg' : fuelTone === 'orange' ? ' · Voorraad laag' : '';
-  $('tankRange').textContent = fuel ? 'Geschatte actieradius ± ' + fmt(fuel.range_km, 0) + ' km' + fuelNotice : unknown;
+  $('tankRange').textContent = fuel ? 'Geschatte actieradius ± ' + fmt(fuel.range_km, 0) + ' km' + fuelNotice : DATA.fuel_reason;
+  $('capacityLink').hidden = !!Number(DATA.settings.tank_capacity_l);
+  $('tankRange').hidden = !$('capacityLink').hidden;
+  $('tankTrack').hidden = !fuel;
+  if (DATA.fuel_outlier) {
+    $('heroConsumption').textContent = '—';
+    $('sinceFull').textContent += ' · Afwijkend verbruik, controleer tankbeurt';
+  }
   setVehicleGauge('tankTrack', fuel?.percent, fuelTone);
 
   const fractions = [];
@@ -3452,9 +3541,20 @@ function renderSmartInsights(){
 function render(){let s=DATA.settings,p=DATA.period,f=DATA.period_full_tank;$('vehicleName').textContent=s.vehicle_name && s.vehicle_name!=='Mijn auto' ? s.vehicle_name : [s.vehicle_make,s.vehicle_model].filter(Boolean).join(' ') || 'Renault Captur';$('fuelType').textContent=s.fuel_type;$('odometer').textContent=DATA.current_odometer==null?'—':fmt(DATA.current_odometer,0);$('heroConsumption').textContent=DATA.latest_full_cycle?.l100!=null?fmt(DATA.latest_full_cycle.l100,2):'—';$('sinceFull').textContent=DATA.since_full_km==null?'Nog geen volle-tank startpunt':`${fmt(DATA.since_full_km,0)} km sinds laatste volle tank`;$('periodLabel').textContent=p.label;$('fuelCount').textContent=`${p.fuel_count} tankbeurt${p.fuel_count===1?'':'en'}`;$('kpiKm').textContent=`${fmt(p.km,1)} km`;$('kpiLiters').textContent=`${fmt(p.liters,2)} L`;$('kpiL100').textContent=f?.l100==null?'—':fmt(f.l100,2);$('kpiKmPerLiter').textContent=kmPerLiter(f);$('kpiCost').textContent=money(p.cost);$('kpiPrice').textContent=p.avg_price==null?'—':`${s.currency} ${fmt(p.avg_price,3)}`;$('kpiCost100').textContent=f?.cost100==null?'—':money(f.cost100);$('fullAvgKmPerLiter').textContent=kmPerLiter(f);if(f?.l100!=null){$('fullAvgVal').textContent=`${fmt(f.l100,2)} L/100 km`;$('fullAvgInfo').innerHTML=`${f.cycles} complete cyclus${f.cycles===1?'':'sen'}<br>${fmt(f.km,0)} km · ${fmt(f.liters,1)} L`}else{$('fullAvgVal').textContent='—';$('fullAvgInfo').textContent='Nog geen complete volle-tank cyclus in deze periode'};renderChart();renderStations();renderHistory();renderBusiness();renderSmartInsights();renderVehicleDashboard();$('eventCount').textContent=`${DATA.total_events} totaal`;document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('active',b.dataset.period===PERIOD));document.querySelectorAll('.seg button').forEach(b=>b.classList.toggle('active',b.dataset.metric===METRIC));switchView(VIEW,false)}
 function renderChart(){let c=$('chart');c.innerHTML='';let vals=DATA.chart.map(x=>Number(x[METRIC]??0)||0),max=Math.max(...vals,1);DATA.chart.forEach(x=>{let w=document.createElement('div');w.className='bar-wrap';let value=Number(x[METRIC]??0)||0,pct=value<=0?1:Math.max(3,value/max*88);let label=METRIC==='cost'?`${DATA.settings.currency}${fmt(value,0)}`:METRIC==='liters'?`${fmt(value,1)}L`:METRIC==='l100'?`${fmt(value,1)}`:`${fmt(value,0)}`;w.innerHTML=`<div class="bar-val">${value?label:''}</div><div class="bar ${METRIC==='l100'?'orange':''}" style="height:${pct}%"></div><div class="bar-label">${x.label}</div>`;c.appendChild(w)})}
 function renderStations(){let box=$('stationStats'),arr=DATA.station_stats||[];$('stationCount').textContent=arr.length?`${arr.length} locatie${arr.length===1?'':'s'}`:'';box.innerHTML='';if(!arr.length){box.innerHTML='<div class="empty">In deze periode zijn nog geen tanklocaties opgeslagen.</div>';return}arr.forEach(x=>{let r=document.createElement('div');r.className='station-row';let map=x.google_maps_uri?`<a class="maplink" target="_blank" rel="noopener" href="${escAttr(x.google_maps_uri)}">📍</a>`:'';r.innerHTML=`<div class="station-icon">⛽</div><div><strong>${esc(x.name)}</strong><small>${x.count}× getankt · ${fmt(x.liters,1)} L · ${money(x.cost)}<br>gem. ${x.avg_price==null?'—':DATA.settings.currency+' '+fmt(x.avg_price,3)}/L${x.address?'<br>'+esc(x.address):''}</small></div>${map}`;box.appendChild(r)})}
-function renderHistory(){let h=$('history');h.innerHTML='';if(!DATA.recent.length){h.innerHTML='<div class="empty">Nog geen registraties. Voeg je eerste kilometerstand of tankbeurt toe.</div>';return}DATA.recent.forEach(e=>{let d=document.createElement('div');d.className='event';let fuel=e.type==='fuel',station=e.station_display||e.station||'',desc=fuel?`${fmt(e.liters,2)} L · ${DATA.settings.currency} ${fmt(e.price_per_liter,3)}/L${station?' · '+esc(station):''}`:`+${fmt(e.delta_km,1)} km`,map=e.google_maps_uri?`<a class="maplink" target="_blank" rel="noopener" href="${escAttr(e.google_maps_uri)}">📍</a>`:'',receipt=e.receipt_archive_id?`<a class="linkbtn" target="_blank" rel="noopener" href="api/receipt-archive/${e.receipt_archive_id}">Bon bekijken</a><a class="linkbtn" href="api/receipt-archive/${e.receipt_archive_id}?download=1" download>Downloaden</a>`:e.receipt_path?`<a class="receipt-link" target="_blank" rel="noopener" href="api/receipt/${e.id}">📷</a>`:'';d.innerHTML=`<div class="event-icon">${fuel?'⛽':'🛣️'}</div><div><strong>${fuel?'Tankbeurt':'Kilometerstand'} · ${fmt(e.odometer,0)} km</strong><small>${e.date_label} ${e.time_label} · ${desc}${e.kilometer_conflict?'<br>⚠️ Kilometerconflict — afstand/verbruik uitgesloten':''}${e.station_address?'<br>'+esc(e.station_address):''}${e.note?'<br>'+esc(e.note):''}</small></div><div class="right">${fuel?`<b>${money(e.cost)}</b>`:`<b>${fmt(e.delta_km,1)} km</b>`}<div class="event-actions">${map}${receipt}${fuel?`<button type="button" class="fuel-receipt-action" onclick="openFuelReceiptLink(${e.id})">📎 Bon toevoegen</button>`:'' }<button class="trash" onclick="removeEvent(${e.id})">🗑️</button></div></div>`;h.appendChild(d)})}
-function switchView(view,remember=true){VIEW=['auto','business','oil'].includes(view)?view:'auto';document.body.classList.toggle('oil-view',VIEW==='oil');document.querySelectorAll('.view').forEach(v=>v.classList.toggle('active',v.id===`view-${VIEW}`));document.querySelectorAll('.view-tab').forEach(b=>{b.classList.toggle('active',b.dataset.view===VIEW);if(b.dataset.view===VIEW)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});if(remember&&VIEW==='oil'&&typeof loadOilHistory==='function')loadOilHistory();if(remember)localStorage.setItem('rit_tank_view',VIEW)}
-document.querySelectorAll('.view-tab').forEach(b=>b.onclick=()=>{switchView(b.dataset.view);window.scrollTo({top:0,behavior:'smooth'})});VIEW=localStorage.getItem('rit_tank_view')||'auto';
+function renderHistory(){
+ renderEvents($('history'), DATA.recent);
+ renderEvents($('fuelHistory'), DATA.fuel_history);
+}
+function renderEvents(h, events){
+ h.innerHTML='';
+ if(!events.length && h.id==='fuelHistory'){h.textContent='Nog geen tankbeurten.';return}
+ if(!events.length){h.innerHTML='<div class="empty">Nog geen registraties. Voeg je eerste kilometerstand of tankbeurt toe.</div>';return}events.forEach(e=>{let d=document.createElement('div');d.className='event';let fuel=e.type==='fuel',station=e.station_display||e.station||'',desc=fuel?`${fmt(e.liters,2)} L · ${DATA.settings.currency} ${fmt(e.price_per_liter,3)}/L${station?' · '+esc(station):''}`:`+${fmt(e.delta_km,1)} km`,map=e.google_maps_uri?`<a class="maplink" target="_blank" rel="noopener" href="${escAttr(e.google_maps_uri)}">📍</a>`:'',receipt=e.receipt_archive_id?`<a class="linkbtn" target="_blank" rel="noopener" href="api/receipt-archive/${e.receipt_archive_id}">Bon bekijken</a><a class="linkbtn" href="api/receipt-archive/${e.receipt_archive_id}?download=1" download>Downloaden</a>`:e.receipt_path?`<a class="receipt-link" target="_blank" rel="noopener" href="api/receipt/${e.id}">Bon bekijken</a>`:'';d.innerHTML=`<div class="event-icon">${fuel?'⛽':'🛣️'}</div><div><strong>${fuel?'Tankbeurt':'Kilometerstand'} · ${fmt(e.odometer,0)} km</strong><small>${e.date_label} ${e.time_label} · ${desc}${e.kilometer_conflict?'<br>⚠️ Kilometerconflict — afstand/verbruik uitgesloten':''}${e.station_address?'<br>'+esc(e.station_address):''}${e.note?'<br>'+esc(e.note):''}</small></div><div class="right">${fuel?`<b>${money(e.cost)}</b>`:`<b>${fmt(e.delta_km,1)} km</b>`}<div class="event-actions">${map}${receipt}${fuel?`<button type="button" class="fuel-receipt-action" onclick="openFuelReceiptLink(${e.id})">📎 Bon toevoegen</button>`:'' }<button class="trash" onclick="removeEvent(${e.id})">🗑️</button></div></div>`;h.appendChild(d)})}
+function switchView(view,remember=true){VIEW=['auto','business','oil','fuel'].includes(view)?view:'auto';document.body.classList.toggle('oil-view',VIEW==='oil');document.body.classList.toggle('fuel-view',VIEW==='fuel');document.querySelectorAll('.view').forEach(v=>v.classList.toggle('active',v.id===`view-${VIEW}`));document.querySelectorAll('.view-tab').forEach(b=>{b.classList.toggle('active',b.dataset.view===VIEW);if(b.dataset.view===VIEW)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});if(remember&&VIEW==='oil'&&typeof loadOilHistory==='function')loadOilHistory();if(remember)localStorage.setItem('rit_tank_view',VIEW)}
+document.querySelectorAll('.view-tab').forEach(b=>b.onclick=()=>{switchView(b.dataset.view);
+ if (VIEW === 'fuel') {
+   window.scrollTo(0,0);
+   openFuel();
+ } else window.scrollTo({top:0,behavior:'smooth'})});VIEW=localStorage.getItem('rit_tank_view')||'auto';
 function smartTripAction(){if(!DATA)return;let active=DATA.business?.active_trip;if(active){switchView('business');$('bizHero').scrollIntoView({block:'start',behavior:'smooth'})}else openTripPoint('start')}
 function renderBusiness(){let b=DATA.business||{},p=b.period||{},y=b.year||{},a=b.active_trip,primary=$('tripPrimaryLabel');if(primary)primary.textContent=a?'Actieve rit bekijken':'Rit starten';let csv=$('bizCsvLink'),pdf=$('bizPdfLink'),scsv=$('settingsBusinessCsv'),spdf=$('settingsBusinessPdf');if(csv)csv.href=`api/business.csv?period=${PERIOD}`;if(pdf)pdf.href=`api/business.pdf?period=${PERIOD}`;if(scsv)scsv.href=`api/business.csv?period=${PERIOD}`;if(spdf)spdf.href=`api/business.pdf?period=${PERIOD}`;$('bizPeriodLabel').textContent=DATA.period.label;$('bizTripCount').textContent=`${p.trips||0} rit${p.trips===1?'':'ten'}`;$('bizKm').textContent=`${fmt(p.business_km||0,1)} km`;$('bizPrivateKm').textContent=`${fmt(p.private_km||0,1)} km`;$('bizPrivateYear').textContent=`${fmt(y.private_km||0,1)} km`;$('bizTrips').textContent=String(p.trips||0);$('bizStops').textContent=String(p.stops||0);$('bizAvg').textContent=`${fmt(p.avg_km||0,1)} km`;let hero=$('bizHero'),actions=$('bizHeroActions');actions.innerHTML='';if(a){hero.classList.add('active-trip');$('bizHeroTitle').textContent=a.purpose||`${a.trip_type_label||'Rit'} actief`;let os=b.odometer_suggestion||{};if(os.active){$('bizHeroInfo').innerHTML=`${a.trip_type_label||'Rit'}${a.client?' · '+esc(a.client):''} · ${fmt(a.km||0,1)} km · ${a.stop_count||0} locatie${a.stop_count===1?'':'s'}<br>Laatste: ${esc(a.last_location||'—')}<br><br>🛰️ <b>Live GPS-afstand</b><br><span id="liveTripTrackedKm">${fmt(os.tracked_km||0,1)} km</span><br>Laatste tellerstand<br><b id="liveTripBaseOdometer">${os.base_odometer!=null?fmt(os.base_odometer,0)+' km':'—'}</b><br>Voorgestelde eindstand<br><b id="liveTripSuggestedOdometer">${os.suggested_odometer!=null?fmt(os.suggested_odometer,0)+' km':'—'}</b><span id="liveTripWarning">${os.suggestion_reliable===false&&os.distance_warning?`<br>⚠️ ${esc(os.distance_warning)}`:''}</span>`}else $('bizHeroInfo').innerHTML=`${a.trip_type_label||'Rit'} · ${fmt(a.km||0,1)} km · ${a.stop_count||0} locaties`;actions.className='biz-actions';actions.innerHTML='<button class="biz-next" onclick="openTripPoint(\'stop\')">📍 Volgende adres</button><button class="biz-finish" onclick="openTripPoint(\'finish\')">🏁 Rit afsluiten</button>'}else{hero.classList.remove('active-trip');$('bizHeroTitle').textContent='Geen actieve rit';$('bizHeroInfo').textContent='Start een rit en leg bij elk adres de locatie en kilometerstand vast.';actions.className='';actions.innerHTML='<button class="biz-start" onclick="openTripPoint(\'start\')">＋ Nieuwe rit</button>'}renderBusinessHistory(b.recent_trips||[]);renderAudit(b.audit||[])}
 async function confirmAssistant(id){try{await api(`api/assistant/${id}/confirm`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({trip_type:'business'})});toast('Zakelijk bevestigd');reloadData()}catch(e){toast(e.message,true)}}
@@ -4065,7 +4165,44 @@ function initFuelInputs(){
  fuelSetDigits('price',price==null?'':String(Math.round(Number(price)*1000)));
  $('fuelOdoLast').textContent=odo==null?'Nog geen vorige kilometerstand':'Laatste geregistreerde stand: '+fmt(odo,0)+' km';
 }
+let fuelDraft = null;
+function resetFuelPhoto(){
+  $('fuelCamera').value='';
+  $('scanStatus').textContent='';
+  $('scanFuel').disabled=false;
+  $('fuelPrompt').close();
+  fuelDraft=null;
+}
+$('fuelCamera').onchange=()=>{
+  if(fuelDraft && $('fuelCamera').files.length) $('fuelPrompt').showModal();
+};
+$('fuelPrompt').oncancel=()=>{ $('fuelCamera').value='' };
+async function chooseFuelPhoto(accepted){
+  const draft=fuelDraft, file=$('fuelCamera').files[0];
+  $('fuelPrompt').close();
+  $('fuelCamera').value='';
+  if(!accepted || !file || !draft) return;
+  clearFuelConflictWarning();
+  draft.processing=true;
+  $('scanFuel').disabled=$('fuelSaveButton').disabled=true;
+  $('scanStatus').textContent='Foto verwerken…';
+  try {
+    const photo=await imageAsJpeg(file);
+    if(photo.length>9700000) throw new Error('Foto te groot. Scan opnieuw.');
+    draft.photo=photo;
+    if(draft===fuelDraft) $('scanStatus').textContent='✓ Bon klaar om te koppelen bij opslaan';
+  } catch(error) {
+    if(draft===fuelDraft) $('scanStatus').textContent=error.message;
+  } finally {
+    draft.processing=false;
+    if(draft===fuelDraft) $('scanFuel').disabled=$('fuelSaveButton').disabled=false;
+  }
+}
 function openFuel(){
+ if(!DATA)return;
+ resetFuelPhoto();
+ const token=Array.from(crypto.getRandomValues(new Uint8Array(16)), x=>x.toString(16).padStart(2,'0')).join('');
+ fuelDraft={token,photo:'',saving:false,processing:false};
  clearFuelConflictWarning();$('fuelSaveButton').disabled=false;FUEL_LOCATION=null;FUEL_PLACE=null;PLACE_RESULTS=[];
  $('fuelDate').value=localInputNow();$('fuelNote').value='';$('fuelAddress').value='';$('fuelFull').checked=true;$('fuelStation').value=DATA.latest_fuel?.station||'';
  $('stations').innerHTML=(DATA.recent_stations||[]).map(s=>'<option value="'+escAttr(s)+'">').join('');
@@ -4096,8 +4233,15 @@ function showFuelConflictWarning(error,payload){
  panel.hidden=false;
 }
 async function submitFuel(payload){
+ const draft=fuelDraft;
+ if(!draft || draft.saving || draft.processing)return;
+ draft.saving=true;
+ $('scanFuel').disabled=$('fuelSaveButton').disabled=true;
+ payload.submission=draft.token;
+ payload.receipt_data_url=draft.photo;
  try{
   let result=await api('api/fuel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  draft.saving=false;
   rememberFuelPrice(payload.price_per_liter);clearFuelConflictWarning();closeModal('fuelModal');
   toast(`Tankbeurt opgeslagen · ${money(result.cost)}${result.kilometer_conflict?' · ⚠️ kilometerconflict':''}${result.receipt?' · bon bewaard':''}`);
   reloadData();
@@ -4106,6 +4250,9 @@ async function submitFuel(payload){
    showFuelConflictWarning(error,payload);return;
   }
   toast(error.message,true);
+ } finally {
+  draft.saving=false;
+  if(draft===fuelDraft) $('scanFuel').disabled=$('fuelSaveButton').disabled=false;
  }
 }
 async function saveFuel(){

@@ -1,0 +1,53 @@
+name: Rit en Tank 34.09
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: d6b54c9427ff84995275040873790a075adc956b
+          path: legacy
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Python en JavaScript
+        run: |
+          pip install websocket-client cryptography google-api-python-client google-auth pillow
+          python -m compileall -q rit_tank
+          for script in rit_tank/*.js; do node --check "$script"; done
+          mkdir data
+          python tests/validate.py legacy/rit_tank data
+          python tests/validate.py rit_tank data > server.log 2>&1 &
+          sleep 3
+          cat server.log
+          curl --fail -s http://127.0.0.1:8971/ > /dev/null
+          npm install --no-save playwright@1.62.1
+          npx playwright install --with-deps chromium webkit
+          node tests/mobile.cjs || { tail -30 server.log; exit 1; }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iPhone-34.09
+          path: proof/
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          docker build --build-arg BUILD_ARCH=amd64 --build-arg BUILD_VERSION=34.09 -t rit-test rit_tank
+          docker run --rm --entrypoint python rit-test -c "import app; assert app.APP_VERSION=='34.09'; app.init_db()"
