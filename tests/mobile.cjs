@@ -39,6 +39,9 @@ async function run(browser, name, width, height, pwa, index) {
   const before=await rows.count();
   assert.equal(before,7+index);
   assert(await rows.first().isVisible());
+  assert(!await el('.vehicle-dashboard').isVisible());
+  const firstBox=await rows.first().boundingBox();
+  assert(firstBox.y>=0 && firstBox.y+firstBox.height<height-60,JSON.stringify(firstBox));
   const open=()=>page.getByText('Nieuwe tankbeurt',{exact:true}).click();
   await open();
   const scan=async()=>{

@@ -3000,7 +3000,14 @@ html{background:#050b0a}body{background:radial-gradient(circle at 50% -12%,rgba(
 #scanFuel{background:#c71e31;color:white;border:1px solid #ff6977;width:100%;min-height:58px;margin:12px 0;font-size:18px;font-weight:800;border-radius:16px}
 #fuelPrompt{color:white;background:#10332b;border:1px solid #47d9bc;border-radius:20px;text-align:center;padding:24px}
 #fuelPrompt::backdrop{background:#000a}
-#fuelPrompt button{min-width:90px;min-height:48px}
+#fuelPrompt button{display:inline-block;min-width:90px;min-height:48px;margin:4px}
+#fuelPrompt button:first-of-type{background:var(--accent,#43edc4);color:#071914}
+body.fuel-view .overview-intro{min-height:0}
+body.fuel-view .overview-intro>.hero,body.fuel-view .dashboard-actions,
+body.fuel-view .app>.action-row,body.fuel-view .app>.tabs,
+body.fuel-view .smart-insight-grid{display:none}
+#view-fuel .linkbtn{margin-block:8px}
+#fuelHistory .event-actions a{margin:0}
 #fuelHistory .event{grid-template-columns:38px minmax(0,1fr);overflow-wrap:anywhere}
 #fuelHistory .right{grid-column:1/-1;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px}
 #fuelHistory .event-actions{display:flex;flex-wrap:wrap}
@@ -3542,7 +3549,7 @@ function renderEvents(h, events){
  h.innerHTML='';
  if(!events.length && h.id==='fuelHistory'){h.textContent='Nog geen tankbeurten.';return}
  if(!events.length){h.innerHTML='<div class="empty">Nog geen registraties. Voeg je eerste kilometerstand of tankbeurt toe.</div>';return}events.forEach(e=>{let d=document.createElement('div');d.className='event';let fuel=e.type==='fuel',station=e.station_display||e.station||'',desc=fuel?`${fmt(e.liters,2)} L · ${DATA.settings.currency} ${fmt(e.price_per_liter,3)}/L${station?' · '+esc(station):''}`:`+${fmt(e.delta_km,1)} km`,map=e.google_maps_uri?`<a class="maplink" target="_blank" rel="noopener" href="${escAttr(e.google_maps_uri)}">📍</a>`:'',receipt=e.receipt_archive_id?`<a class="linkbtn" target="_blank" rel="noopener" href="api/receipt-archive/${e.receipt_archive_id}">Bon bekijken</a><a class="linkbtn" href="api/receipt-archive/${e.receipt_archive_id}?download=1" download>Downloaden</a>`:e.receipt_path?`<a class="receipt-link" target="_blank" rel="noopener" href="api/receipt/${e.id}">Bon bekijken</a>`:'';d.innerHTML=`<div class="event-icon">${fuel?'⛽':'🛣️'}</div><div><strong>${fuel?'Tankbeurt':'Kilometerstand'} · ${fmt(e.odometer,0)} km</strong><small>${e.date_label} ${e.time_label} · ${desc}${e.kilometer_conflict?'<br>⚠️ Kilometerconflict — afstand/verbruik uitgesloten':''}${e.station_address?'<br>'+esc(e.station_address):''}${e.note?'<br>'+esc(e.note):''}</small></div><div class="right">${fuel?`<b>${money(e.cost)}</b>`:`<b>${fmt(e.delta_km,1)} km</b>`}<div class="event-actions">${map}${receipt}${fuel?`<button type="button" class="fuel-receipt-action" onclick="openFuelReceiptLink(${e.id})">📎 Bon toevoegen</button>`:'' }<button class="trash" onclick="removeEvent(${e.id})">🗑️</button></div></div>`;h.appendChild(d)})}
-function switchView(view,remember=true){VIEW=['auto','business','oil','fuel'].includes(view)?view:'auto';document.body.classList.toggle('oil-view',VIEW==='oil');document.querySelectorAll('.view').forEach(v=>v.classList.toggle('active',v.id===`view-${VIEW}`));document.querySelectorAll('.view-tab').forEach(b=>{b.classList.toggle('active',b.dataset.view===VIEW);if(b.dataset.view===VIEW)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});if(remember&&VIEW==='oil'&&typeof loadOilHistory==='function')loadOilHistory();if(remember)localStorage.setItem('rit_tank_view',VIEW)}
+function switchView(view,remember=true){VIEW=['auto','business','oil','fuel'].includes(view)?view:'auto';document.body.classList.toggle('oil-view',VIEW==='oil');document.body.classList.toggle('fuel-view',VIEW==='fuel');document.querySelectorAll('.view').forEach(v=>v.classList.toggle('active',v.id===`view-${VIEW}`));document.querySelectorAll('.view-tab').forEach(b=>{b.classList.toggle('active',b.dataset.view===VIEW);if(b.dataset.view===VIEW)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});if(remember&&VIEW==='oil'&&typeof loadOilHistory==='function')loadOilHistory();if(remember)localStorage.setItem('rit_tank_view',VIEW)}
 document.querySelectorAll('.view-tab').forEach(b=>b.onclick=()=>{switchView(b.dataset.view);
  if (VIEW === 'fuel') {
    window.scrollTo(0,0);
