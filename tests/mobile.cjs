@@ -47,8 +47,8 @@ async function run(browser, name, width, height, pwa, index) {
   await review.getByRole('button',{name:/Stap voor stap|hervatten/}).click();
   await el('#reviewFocus').waitFor();
   await shot('controle');
-  await el('#reviewFocus').getByText('Volgende').click();
-  await el('#reviewFocus').getByText('Aanpassen').click();
+  await el('#reviewFocus').getByRole('button',{name:'Volgende',exact:true}).click();
+  await el('#reviewFocus').getByRole('button',{name:'Aanpassen',exact:true}).click();
   await el('#editType').selectOption('private');
   await el('#editPreview').waitFor();
   await el('#tripEditModal .close').click();

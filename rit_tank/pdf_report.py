@@ -525,8 +525,8 @@ def business_pdf(period: str = 'month', year: str | None = None, month: str | No
         'text': (12, 15, 18),
         'muted': (151, 167, 180),
         'line': (43, 53, 64),
-        'blue': (82, 186, 255),
-        'teal': (88, 223, 177),
+        'blue': (64, 100, 136),
+        'teal': (127, 149, 69),
         'card': (244, 247, 250),
         'card2': (236, 243, 247),
     }

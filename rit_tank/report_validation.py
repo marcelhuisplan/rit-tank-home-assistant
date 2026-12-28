@@ -1,7 +1,7 @@
 """Offline data-quality checks for the exact visible declaration rows.
 
 No continuity check: private driving between business trips is expected.
-No fiscal approval, persisted review state, routing or data correction.
+Review decisions are separate from trip data and never suppress errors.
 """
 from datetime import datetime
 from decimal import Decimal, InvalidOperation

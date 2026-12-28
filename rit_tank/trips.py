@@ -710,7 +710,7 @@ def edit_business_trip(
             ),
         )
         if payload.get('trip_type') in ('private','business') and trip_type != current.get('trip_type'):
-            con.execute('UPDATE trip_stops SET segment_trip_type=? WHERE trip_id=? AND sequence_no>0',
+            con.execute("UPDATE trip_stops SET segment_trip_type=?,segment_classification_source='manual' WHERE trip_id=? AND sequence_no>0",
                         (trip_type, trip_id))
         changes = payload.get('stops', [])
         if not isinstance(changes, list):
