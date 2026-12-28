@@ -547,7 +547,7 @@ def business_pdf(period: str = 'month', year: str | None = None, month: str | No
     logo_path = Path(__file__).with_name('huisplan-logo.jpg')
     try:
         if logo_path.exists():
-            pdf_images['ImLogo'] = (900, 827, logo_path.read_bytes())
+            pdf_images['ImLogo'] = (900, 250, logo_path.read_bytes())
     except OSError:
         pass
 
@@ -556,10 +556,10 @@ def business_pdf(period: str = 'month', year: str | None = None, month: str | No
     def draw_header(page: _SimplePdfPage, compact: bool = False) -> None:
         title_y = HEADER_TOP_Y
         subtitle_y = HEADER_TOP_Y - 18
-        logo_w = 46
-        logo_h = logo_w * 827 / 900
-        logo_x = 489
-        logo_y = HEADER_TOP_Y - 40
+        logo_w = 126
+        logo_h = logo_w * 250 / 900
+        logo_x = 433
+        logo_y = HEADER_TOP_Y - 27
         header_line_y = HEADER_TOP_Y - 45
         page_y_after = HEADER_TOP_Y - 63
         page.text('Zakelijke kilometerdeclaratie', 36, title_y, 26 if not compact else 15, bold=True, rgb=palette['text'])
