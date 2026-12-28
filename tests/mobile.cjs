@@ -30,6 +30,47 @@ async function run(browser, name, width, height, pwa, index) {
   }
   await page.waitForFunction(()=>document.querySelector('#tankEstimate').textContent.includes('L ('));
   await shot('dashboard');
+  assert.match(await el('#rangeKm').innerText(),/± \d+/);
+  assert(!await el('#heroConsumption,#sinceFull').count());
+  assert(await el('.brand-mark img').evaluate(i=>i.complete&&i.naturalWidth===192));
+  const odo=await el('#odometer').boundingBox(),range=await el('#rangeKm').boundingBox();
+  assert(range.x>odo.x+odo.width && Math.abs(odo.y-range.y)<3);
+  const buttons=el('.dashboard-actions .trip-primary');
+  assert.equal(await buttons.count(),2);
+  const second=await buttons.last().boundingBox(),nav=await el('.bottom-nav').boundingBox();
+  assert(second.y+second.height<=nav.y+1,JSON.stringify({height,second,nav}));
+  await buttons.first().click();
+  await el('#pdfYear').fill('2026');
+  await el('#pdfMonth').selectOption('2');
+  const review=el('#reportResults');
+  await review.locator('summary').filter({hasText:'0,0 km afstand (2)'}).waitFor();
+  await review.getByRole('button',{name:/Stap voor stap|hervatten/}).click();
+  await el('#reviewFocus').waitFor();
+  await shot('controle');
+  await el('#reviewFocus').getByRole('button',{name:'Volgende',exact:true}).click();
+  await el('#reviewFocus').getByRole('button',{name:'Aanpassen',exact:true}).click();
+  await el('#editType').selectOption('private');
+  await el('#editPreview').waitFor();
+  await el('#tripEditModal .close').click();
+  if(index===0){
+    for(const action of ['Opgelost','Heropenen']){
+      if(action==='Heropenen'){
+        await review.getByText('Afgehandeld 1').click();
+        await review.locator('summary').first().click();
+      }
+      page.once('dialog',d=>d.accept('Test'));
+      await review.getByRole('button',{name:action,exact:true}).click();
+      await review.getByText(action==='Opgelost'?'Afgehandeld 1':'Afgehandeld 0').waitFor();
+    }
+    for(const format of ['pdf','csv']){
+      const url='http://127.0.0.1:8971/api/business.'+format+'?period=month&year=2026&month=2';
+      assert.equal((await page.request.get(url)).status(),409);
+      const exported=await page.request.get(url+'&allow_warnings=true');
+      assert.equal(exported.status(),200);
+      assert((await exported.body()).length>100);
+    }
+  }
+  await el('#pdfPeriodModal .close').click();
   const tab=el('.bottom-nav [data-view="fuel"]');
   await tab.click();
   const close=()=>el('#fuelModal .close').click();
@@ -72,7 +113,7 @@ async function run(browser, name, width, height, pwa, index) {
   await el('#fuelOdo').fill(String(3200+index*500));
   await el('#fuelLitersInput').fill('3000');
   await el('#fuelPriceInput').fill('2000');
-  await el('#fuelDate').fill('2026-03-08T'+String(10+index)+':00');
+  await el('#fuelDate').fill('2026-03-08T'+String(8+index).padStart(2,'0')+':00');
   await scan();
   await el('#fuelPrompt').getByText('Ja').click();
   await page.getByText(/Bon klaar/).waitFor();
@@ -106,7 +147,7 @@ async function run(browser, name, width, height, pwa, index) {
   for (const engine of [chromium,webkit]){
     const browser=await engine.launch();
     try {
-      for (const [w,h] of [[390,844],[375,667],[820,1180]])
+      for (const [w,h] of [[390,844],[375,667],[430,932],[820,1180]])
         for(const pwa of [false,true]) await run(browser,engine.name(),w,h,pwa,index++);
     } finally {await browser.close()}
   }
