@@ -30,6 +30,20 @@ async function run(browser, name, width, height, pwa, index) {
   }
   await page.waitForFunction(()=>document.querySelector('#tankEstimate').textContent.includes('L ('));
   await shot('dashboard');
+  assert.equal(await el('#lastOilDate').getAttribute('datetime'),'2025-01-10');
+  assert.match(await el('#lastOilDistance').innerText(),/km geleden/);
+  assert(await el('.oil-last').evaluate(e=>e.scrollWidth<=e.clientWidth));
+  await page.evaluate(()=>{
+    const saved=DATA.oil_insight;
+    DATA.oil_insight={...saved,warning_label:'Onder minimum',since_ok_km:null};
+    renderVehicleDashboard();
+  });
+  assert.match(await el('#oilDashboardWarning').innerText(),/Onder minimum/);
+  assert.equal(await el('#lastOilDistance').innerText(),'Afstand onbekend');
+  await page.evaluate(()=>{DATA.oil_insight={};renderVehicleDashboard()});
+  assert.equal(await el('#lastOilDistance').innerText(),'');
+  await page.evaluate(()=>reloadData());
+  await el('#lastOilDate[datetime]').waitFor();
   assert.match(await el('#rangeKm').innerText(),/± \d+/);
   assert(!await el('#heroConsumption,#sinceFull').count());
   assert(await el('.brand-mark img').evaluate(i=>i.complete&&i.naturalWidth===192));

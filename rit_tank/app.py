@@ -3178,6 +3178,25 @@ body .hero.vehicle-dashboard{background:radial-gradient(ellipse at 75% 22%,#304e
 #editPreview{font-weight:700;color:#c1d989}
 @media(max-width:360px){.vehicle-dashboard .meters .odo strong{font-size:7vw}.meters>div+div{padding-left:6px}}
 
+
+.oil-last{grid-column:1/-1;display:grid;grid-template-columns:1fr auto;align-items:center;gap:3px 6px;padding:8px 11px;background:#0c1d2c;border:1px solid #416078;border-radius:11px;font-size:13px;font-weight:650}
+.oil-last b{font-size:12px;color:#c0d987}
+.oil-last strong{grid-column:2;grid-row:1/3;text-align:right}
+.oil-last:not(:has(time[datetime])) b{grid-column:1/-1;color:#c3d1de}
+@media(max-width:560px){
+  .vehicle-gauge.oil{row-gap:5px}
+  .vehicle-dashboard .hero-car img{max-height:clamp(83px,calc(34svh - 126px),160px)}
+}
+@media(max-width:560px) and (max-height:740px){
+  .oil-last{padding:4px 8px;font-size:12px;gap:2px 4px}
+  .vehicle-dashboard .hero-car img{max-height:76px}
+  .vehicle-dashboard h2{margin-block:1px 3px}
+  .vehicle-gauge small{line-height:1.2}
+  .vehicle-dashboard .meters .odo{margin-top:2px}
+  .vehicle-dashboard .vehicle-stats dd{margin-top:2px}
+  .vehicle-dashboard .vehicle-stats{margin-top:4px}
+}
+@media(max-width:359px){.oil-last strong{grid-column:1/-1;grid-row:auto;text-align:left}}
 </style>
 </head>
 <body>
@@ -3207,7 +3226,11 @@ body .hero.vehicle-dashboard{background:radial-gradient(ellipse at 75% 22%,#304e
       <div class="gauge-track" id="oilTrack" aria-hidden="true"><i class="gauge-fill"></i></div>
       <small id="oilEstimateDetail">Onvoldoende gegevens voor schatting</small>
       <small class="oil-warning" id="oilDashboardWarning" role="status"></small>
-    </div></div>
+    </div>
+      <div class="oil-last"><b id="lastOilLabel">Nog geen goede controle geregistreerd</b>
+        <time id="lastOilDate"></time><strong id="lastOilDistance"></strong>
+      </div>
+    </div>
     <dl class="vehicle-stats">
       <div><dt><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 19a10 10 0 1 1 20 0M12 14l4-5M4 13l2 1M8 8l1 2m3-4v2m8 5-2 1"/><circle cx="12" cy="15" r="1.5"/></svg>Jaarverbruik</dt><dd id="yearEfficiency">—</dd></div>
       <div><dt><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="15" cy="5" rx="6" ry="2.5"/><path d="M9 5v4m12-4v9c0 2-3 3-6 3"/><ellipse cx="8" cy="12" rx="6" ry="2.5"/><path d="M2 12v6c0 4 12 4 12 0v-6m-12 3c0 4 12 4 12 0"/></svg><span>Kosten per km<br>(geschat)</span></dt><dd id="yearCostKm">—</dd></div>
@@ -3573,6 +3596,18 @@ function renderVehicleDashboard() {
   else if (oilDetail.length) oilDetail.push('Bijvulverbruik nog onbekend');
   $('oilEstimateDetail').textContent = oilDetail.join(' · ') || unknown;
   $('oilDashboardWarning').textContent = oil.warning_label ? '⚠ ' + oil.warning_label : '';
+  const date = $('lastOilDate');
+  const distance = $('lastOilDistance');
+  if (oil.last_ok_date) {
+    $('lastOilLabel').textContent='✓ Laatste goede controle';
+    date.dateTime=oil.last_ok_date;
+    date.textContent=new Date(oil.last_ok_date+'T12:00:00').toLocaleDateString('nl-NL',{day:'numeric',month:'long',year:'numeric'});
+    distance.textContent=oil.since_ok_km==null?'Afstand onbekend':fmt(oil.since_ok_km,Number.isInteger(oil.since_ok_km)?0:1)+' km geleden';
+  } else {
+    $('lastOilLabel').textContent='Nog geen goede controle geregistreerd';
+    date.removeAttribute('datetime');
+    date.textContent=distance.textContent='';
+  }
   $('yearEfficiency').textContent = year.km_per_liter == null ? '—' : '1 : ' + fmt(year.km_per_liter, 1);
   $('yearCostKm').textContent = year.fuel_cost_per_km == null ? '—' : '€ ' + fmt(year.fuel_cost_per_km, 2);
   $('yearNet').textContent = year.balance_after_fuel == null ? '—' : '€ ' + fmt(year.balance_after_fuel, 2);

@@ -192,7 +192,7 @@ with app.db() as con:
 oil=app.summary()['oil_insight']
 assert oil['last_ok_date']=='2025-01-10' and oil['since_ok_km']==700 and oil['warning_status']=='below_min'
 with app.db() as con:
-    con.execute('DELETE FROM oil_level_checks')
+    con.execute('DELETE FROM oil_level_checks WHERE level_status=\'below_min\'')
     con.commit()
 print('PASS last normal check and later warning',flush=True)
 

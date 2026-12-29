@@ -1,3 +1,7 @@
+# 34.11
+
+Eén rode knop OPSLAAN met verplichte tankbon. Het olieblok toont de laatste goede controle en gereden kilometers. Dagelijks om 23.59 uur worden afgeronde ritten (ook privé) als leesbare CSV en PDF opgeslagen na configuratie van daily_reports_folder en google_drive_oauth_json.
+
 # 34.10
 
 Huisplan-logo en kleuren, actieradius naast de tellerstand en gegroepeerde declaratiecontrole met voorstellen, correcties en heropenbare beoordelingen.
