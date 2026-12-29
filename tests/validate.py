@@ -1,4 +1,4 @@
-"""Run only with the disposable 34.09 fixture in CI."""
+"""Run only with the disposable 34.10 fixture in CI."""
 import base64
 import io
 import sys
@@ -21,10 +21,11 @@ Image.new('RGB', (160, 300), 'white').save(picture, 'JPEG')
 photo = 'data:image/jpeg;base64,' + base64.b64encode(picture.getvalue()).decode()
 
 def fill(km, day, liters=30, **extra):
+    if app.APP_VERSION=="34.11": extra.setdefault("receipt_data_url",photo)
     return app.add_fuel(dict(odometer=km, liters=liters, price_per_liter=2,
                              created_at=f'2026-03-{day:02d}T12:00:00', **extra))
 
-if app.APP_VERSION == '34.09':
+if app.APP_VERSION == '34.10':
     fill(1000, 1, receipt_data_url=photo)
     fill(1500, 2)
     fill(2000, 3)
@@ -33,7 +34,7 @@ if app.APP_VERSION == '34.09':
     assert app.summary()['fuel_estimate'] is None
     sys.exit()
 
-assert app.APP_VERSION == '34.10'
+assert app.APP_VERSION == '34.11'
 assert app.active_business_trip()
 assert (app.RECEIPT_DIR / app.summary()['fuel_history'][-1]['receipt_path']).read_bytes() == picture.getvalue()
 assert 'Instellingen' in app.summary()['fuel_reason']
@@ -68,10 +69,10 @@ with patch.object(app, 'audit', side_effect=fail_after_photo):
         assert str(error)=='test'
     else:
         raise AssertionError('Expected rollback')
-assert len(list(app.RECEIPT_DIR.iterdir())) == 1
+assert len(list(app.RECEIPT_DIR.iterdir())) == 4
 first = fill(2700, 7, submission='a'*32, receipt_data_url=photo)
 assert fill(2700, 7, submission='a'*32, receipt_data_url=photo)['id']==first['id']
-assert len(list(app.RECEIPT_DIR.iterdir())) == 2
+assert len(list(app.RECEIPT_DIR.iterdir())) == 5
 assert len(app.summary()['fuel_history']) == 7
 assert app.active_business_trip()
 print('PASS upgrade, range, partial fills, outlier, rollback and retry', flush=True)
@@ -126,9 +127,74 @@ except ValueError:
 else:
     raise AssertionError('error dismissed')
 assert b'/ImLogo' in app.business_pdf('month','2026','2')[0]
-assert b'3410' in app.SERVICE_WORKER and b'34.10' in app.SERVICE_WORKER
+assert b'3410' in app.SERVICE_WORKER and b'34.11' in app.SERVICE_WORKER
 print('PASS grouping, history, reopening, classification, active trip, PDF',flush=True)
+from datetime import datetime
+import hashlib
+from unittest.mock import MagicMock
+import daily
+for bad in ('','data:image/jpeg;base64,YQ=='):
+    try:
+        fill(3200,8,receipt_data_url=bad)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('Geen leesbare bon')
+assert len(app.summary()['fuel_history'])==7
 
+def at(day,hour=23,minute=59):
+    return datetime(2026,2,day,hour,minute,tzinfo=app.tz())
+
+cfg=dict(app.backup_config(),oauth='test',daily_folder='testfolder')
+assert cfg['daily']
+stored={}
+def capture(service,folder,day,files):
+    assert files['pdf'].startswith(b'%PDF-') and b'Testweg' in files['pdf']
+    assert b'Testweg' in files['csv']
+    stored[day]=files
+
+with patch.object(app,'backup_config',return_value=cfg), patch.object(app,'drive_service',return_value=object()), patch.object(daily,'upload',side_effect=capture) as send:
+    daily.run(app,at(1,23,58))
+    assert not stored
+    daily.run(app,at(1))
+    daily.run(app,at(1))
+    assert send.call_count==1
+    send.side_effect=OSError()
+    daily.run(app,at(2))
+    assert app.assistant_state_get('daily_archive')['error']
+    send.side_effect=capture
+    daily.run(app,at(5,1))
+    daily.run(app,at(5))
+    assert len(stored)==4 and send.call_count==5
+    assert not app.assistant_state_get('daily_archive')['error']
+    cfg['daily']=False
+    daily.run(app,at(6))
+    assert send.call_count==5
+drive=MagicMock()
+api=drive.files.return_value
+api.list.return_value.execute.return_value={'files':[]}
+files=stored['2026-02-01']
+checks=[hashlib.md5(raw,usedforsecurity=False).hexdigest() for raw in files.values()]
+api.create.return_value.execute.side_effect=[{'md5Checksum':c} for c in checks]
+daily.upload(drive,'testfolder','2026-02-01',files,lambda stream,**kw:stream)
+assert api.create.call_count==2
+api.list.return_value.execute.side_effect=[{'files':[{'id':'test','md5Checksum':c}]} for c in checks]
+daily.upload(drive,'testfolder','2026-02-01',files,lambda stream,**kw:stream)
+assert api.create.call_count==2 and api.update.call_count==0
+print('PASS mandatory image, daily CSV/PDF, no trips, retry, deduplication',flush=True)
+
+
+assert app.summary()['oil_insight']['last_ok_date'] is None
+with app.db() as con:
+    for day,km,status in [('2025-01-10',2000,'normal'),('2025-01-11',2100,'below_min')]:
+        app.oil_history.add_check(con,dict(checked_on=day,odometer=km,level_status=status),app.iso_local())
+    con.commit()
+oil=app.summary()['oil_insight']
+assert oil['last_ok_date']=='2025-01-10' and oil['since_ok_km']==700 and oil['warning_status']=='below_min'
+with app.db() as con:
+    con.execute('DELETE FROM oil_level_checks WHERE level_status=\'below_min\'')
+    con.commit()
+print('PASS last normal check and later warning',flush=True)
 
 class LocalHandler(app.Handler):
     def _is_ingress(self):
