@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import daily
+import sys
 import csv
 from contextlib import closing, contextmanager
 from decimal import Decimal, InvalidOperation
@@ -52,7 +54,7 @@ def administration_serialized(function):
             return function(*args, **kwargs)
     return wrapped
 
-APP_VERSION = '34.10'
+APP_VERSION = '34.11'
 SESSION_COOKIE = 'rit_tank_session'
 LOGIN_LOCK = threading.RLock()
 BACKUP_LOCK = threading.Lock()
@@ -1147,6 +1149,8 @@ def add_odometer(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def add_fuel(payload: dict[str, Any]) -> dict[str, Any]:
+    if not payload.get('receipt_data_url'):
+        raise ValueError('Scan eerst de tankbon. Zonder bon kun je niet opslaan.')
     odo = to_float(payload.get('odometer'))
     liters = to_float(payload.get('liters'))
     price = to_float(payload.get('price_per_liter'))
@@ -1332,6 +1336,8 @@ RECEIPT_DIR = DATA_DIR / 'receipts'
 def backup_config() -> dict[str, Any]:
     opts = load_options()
     return {
+        'daily': option_bool(opts.get('daily_reports_enabled',True)),
+        'daily_folder': str(opts.get('daily_reports_folder') or '').strip().split('?')[0].rstrip('/').split('/')[-1],
         'enabled': option_bool(opts.get('google_drive_enabled')),
         'folder_id': str(opts.get('google_drive_folder_id') or '').strip(),
         'credentials': str(opts.get('google_drive_service_account_json') or '').strip(),
@@ -1345,7 +1351,15 @@ def backup_config() -> dict[str, Any]:
 def backup_status() -> dict[str, Any]:
     cfg = backup_config()
     state = assistant_state_get('backup_status', {}) or {}
+    archive = assistant_state_get('daily_archive',{}) or {}
+    if archive.get('folder')!=cfg['daily_folder']:
+        archive={}
     return {
+        'daily_status': ('Uitgeschakeld' if not cfg['daily'] else
+                         'Vul de Drive-map en Google OAuth in bij de app-configuratie.' if not cfg['oauth'] or not cfg['daily_folder'] else
+                         'Upload mislukt. Controleer de map en Google-toegang. Nieuwe poging volgt.' if archive.get('error') else
+                         'Laatst opgeslagen dag: '+archive['last'] if archive.get('last') else
+                         'Ingeschakeld · nog geen dag opgeslagen.'),
         'enabled': cfg['enabled'],
         'configured': bool(cfg['enabled'] and cfg['folder_id'] and (cfg['credentials'] or cfg['oauth']) and len(cfg['password']) >= 12),
         'hour': cfg['hour'],
@@ -1502,6 +1516,18 @@ def run_drive_backup() -> dict[str, Any]:
         BACKUP_LOCK.release()
 
 
+def _daily_reports_worker() -> None:
+    while True:
+        try:
+            now = now_local()
+            with BACKUP_LOCK:
+                daily.run(sys.modules[__name__],now)
+        except Exception:
+            print('Dagarchief kon niet worden bijgewerkt.',flush=True)
+        now=now_local()
+        time.sleep(min(900, max(1, (23-now.hour)*3600+(59-now.minute)*60-now.second)) if now.hour!=23 or now.minute!=59 else 65)
+
+
 def _backup_worker() -> None:
     while True:
         try:
@@ -1564,6 +1590,14 @@ def save_receipt_data(data_url: str, event_id: int) -> str | None:
         raise ValueError('Tankbon kon niet worden gelezen.')
     if len(raw)>7*1024*1024:
         raise ValueError('Tankbon is te groot (maximaal 7 MB).')
+    from PIL import Image
+    try:
+        with Image.open(io.BytesIO(raw)) as image:
+            if image.width * image.height > 26000000 or Image.MIME.get(image.format)!=mime:
+                raise ValueError()
+            image.load()
+    except Exception:
+        raise ValueError('De foto is niet leesbaar. Scan de tankbon opnieuw.') from None
     ext={'image/jpeg':'.jpg','image/png':'.png','image/webp':'.webp','image/heic':'.heic','image/heif':'.heif'}[mime]
     RECEIPT_DIR.mkdir(parents=True,exist_ok=True)
     path=RECEIPT_DIR/f'fuel_{event_id}{ext}'
@@ -2166,6 +2200,7 @@ def start_assistant_threads() -> None:
     threading.Thread(target=_assistant_action_listener, daemon=True, name='rit-tank-actions').start()
     if setting_bool('assistant_sync_zones', True):
         threading.Thread(target=sync_all_known_place_zones, daemon=True, name='rit-tank-zones').start()
+    threading.Thread(target=_daily_reports_worker, daemon=True, name='rit-tank-daily').start()
     threading.Thread(target=_backup_worker, daemon=True, name='rit-tank-backup').start()
 
 
@@ -3004,11 +3039,11 @@ html{background:#06090b}body{background:radial-gradient(circle at 50% -12%,rgba(
 #fuelModal #fuelDate,#fuelModal #fuelStation,#fuelModal #fuelNote{min-height:56px;font-size:16px;background:#0e1216;color:white;border:1px solid #34404a;border-radius:14px;padding:12px}
 #fuelModal .fuel-date-next{width:100%;min-height:48px;margin-top:10px;touch-action:manipulation}
 #fuelModal #fuelSaveButton{min-height:58px}
-#scanFuel{background:#c71e31;color:white;border:1px solid #ff6977;width:100%;min-height:58px;margin:12px 0;font-size:18px;font-weight:800;border-radius:16px}
-#fuelPrompt{color:white;background:#162534;border:1px solid #6d9ed0;border-radius:20px;text-align:center;padding:24px}
-#fuelPrompt::backdrop{background:#000a}
-#fuelPrompt button{display:inline-block;min-width:90px;min-height:48px;margin:4px}
-#fuelPrompt button:first-of-type{background:var(--accent,#6fa7e0);color:#0a1219}
+#fuelModal #fuelSaveButton{background:#c71e31;color:white;border:1px solid #ff6977;width:100%;min-height:58px;margin:12px 0;font-size:18px;font-weight:800;border-radius:16px}
+#fuelPrompt,#needReceipt{color:white;background:#162534;border:1px solid #6d9ed0;border-radius:20px;text-align:center;padding:24px}
+#fuelPrompt::backdrop,#needReceipt::backdrop{background:#000a}
+#fuelPrompt button,#needReceipt button{display:inline-block;min-width:90px;min-height:48px;margin:4px}
+#fuelPrompt button:first-of-type,#needReceipt button:first-of-type{background:var(--accent,#6fa7e0);color:#0a1219}
 body.fuel-view .overview-intro{min-height:0}
 body.fuel-view .overview-intro>.hero,body.fuel-view .dashboard-actions,
 body.fuel-view .app>.action-row,body.fuel-view .app>.tabs,
@@ -3294,14 +3329,19 @@ body .hero.vehicle-dashboard{background:radial-gradient(ellipse at 75% 22%,#304e
   <div class="guide-section" id="fuelStepFinish"><div class="guide-head"><span class="step-badge">5</span><b>Afronden</b><small>Controleer en sla op</small></div><div class="toggle" style="margin-top:0"><div><b>Volgetankt</b><div style="color:var(--muted);font-size:11px">Nodig voor betrouwbaar werkelijk verbruik</div></div><label class="switch"><input id="fuelFull" type="checkbox" checked><span class="slider"></span></label></div><div class="field"><label>Notitie (optioneel)</label><input id="fuelNote" maxlength="200" enterkeyhint="next" onkeydown="fuelAdvance(event,'fuelDate')" placeholder="Bijv. snelweg, vakantie..."></div></div>
   <div class="guide-section guide-date" id="fuelStepDate"><div class="guide-head"><span class="step-badge">6</span><b>Datum & tijd</b><small>Staat standaard op nu; wijzig zo nodig</small></div><div class="field" style="margin-top:0"><label for="fuelDate">Datum & tijd van deze tankbeurt</label><input id="fuelDate" type="datetime-local" enterkeyhint="done" onkeydown="fuelAdvance(event)"></div></div>
   <input hidden id="fuelCamera" type="file" accept="image/*" capture="environment">
-  <button type="button" id="scanFuel" onclick="$('fuelCamera').click()">Scan tankbon</button>
+  <dialog id="needReceipt" aria-labelledby="needTitle">
+    <h3 id="needTitle">Scan eerst de tankbon</h3>
+    <p>Zonder tankbon kun je deze tankbeurt niet opslaan.</p>
+    <button class="linkbtn" onclick="$('needReceipt').close();$('fuelCamera').click()">Camera openen</button>
+    <button class="linkbtn" onclick="$('needReceipt').close()">Annuleren</button>
+  </dialog>
   <div id="scanStatus" role="status"></div>
   <dialog id="fuelPrompt" aria-labelledby="fuelQuestion">
-    <h3 id="fuelQuestion">Tankbon koppelen?</h3>
+    <h3 id="fuelQuestion">Tankbon koppelen?</h3><p>Bij Ja wordt de tankbeurt direct opgeslagen als de invoer klopt.</p>
     <button class="linkbtn" onclick="chooseFuelPhoto(true)">Ja</button>
     <button class="linkbtn" onclick="chooseFuelPhoto(false)">Nee</button>
   </dialog>
-  <button class="save" type="button" id="fuelSaveButton" onclick="saveFuel()">Tankbeurt opslaan</button><div id="fuelConflictWarning" hidden role="alert" style="margin-top:14px;padding:14px;border:2px solid #b97517;border-radius:12px;background:#fff4db;color:#37260b"><strong>⚠️ Kilometerconflict — historische tankbon</strong><p>De ingevoerde kilometerstand botst met de volgende registratie(s):</p><ul id="fuelConflictDetails" style="padding-left:22px"></ul><p>Je kunt deze tankbon bewust opslaan. Hij wordt gemarkeerd als kilometerconflict; onbetrouwbare afstanden en verbruikscycli worden niet meegerekend. De actuele tellerstand verandert niet.</p><button class="save" type="button" onclick="saveFuelConfirmed()">Ja, ondanks kilometerconflict opslaan</button><button class="linkbtn" type="button" onclick="clearFuelConflictWarning()">Terug naar tankbon</button></div>
+  <button class="save" type="button" id="fuelSaveButton" onclick="saveFuel()">OPSLAAN</button><div id="fuelConflictWarning" hidden role="alert" style="margin-top:14px;padding:14px;border:2px solid #b97517;border-radius:12px;background:#fff4db;color:#37260b"><strong>⚠️ Kilometerconflict — historische tankbon</strong><p>De ingevoerde kilometerstand botst met de volgende registratie(s):</p><ul id="fuelConflictDetails" style="padding-left:22px"></ul><p>Je kunt deze tankbon bewust opslaan. Hij wordt gemarkeerd als kilometerconflict; onbetrouwbare afstanden en verbruikscycli worden niet meegerekend. De actuele tellerstand verandert niet.</p><button class="save" type="button" onclick="saveFuelConfirmed()">Ja, ondanks kilometerconflict opslaan</button><button class="linkbtn" type="button" onclick="clearFuelConflictWarning()">Terug naar tankbon</button></div>
 </div></div>
 
 <div class="modal" id="kmModal"><div class="sheet"><div class="grab"></div><div class="sheethead"><h2>🛣️ Kilometerstand</h2><button class="close" onclick="closeModal('kmModal')">✕</button></div><input id="kmOdo" type="hidden"><div class="guide-section active" id="kmStepOdo"><div class="guide-head"><span class="step-badge">1</span><b>Nieuwe kilometerstand</b><small>Laatste stand is vooringesteld</small></div><div class="odo-wheelbox" id="kmOdoWheels"></div><div class="odo-live"><b id="kmOdoDisplay">—</b><span>km</span></div><div class="odo-last" id="kmOdoLast"></div><button class="guide-next" type="button" onclick="guideTo('kmStepRest')">Verder →</button></div><div class="guide-section" id="kmStepRest"><div class="field" style="margin-top:0"><label>Datum & tijd</label><input id="kmDate" type="datetime-local"></div><div class="field"><label>Notitie (optioneel)</label><input id="kmNote" maxlength="200" placeholder="Bijv. thuiskomst, zakelijke rit..."></div><button class="save" onclick="saveKm()">Kilometerstand opslaan</button></div></div></div>
@@ -3411,6 +3451,7 @@ body .hero.vehicle-dashboard{background:radial-gradient(ellipse at 75% 22%,#304e
     <div class="settings-actions"><button class="linkbtn" style="font:inherit" onclick="testAssistantNotification()">🔔 Test melding</button><button class="linkbtn" style="font:inherit" onclick="syncAssistantZones()">📍 Zones synchroniseren</button></div>
   </div>
   <div class="field" id="initialWrap"><label>Begin-kilometerstand</label><input id="setInitial" type="number" inputmode="decimal" step="0.1"><div style="font-size:11px;color:var(--muted);margin-top:5px">Alleen van toepassing als er nog geen registraties zijn.</div></div>
+  <div class="pwa-card"><b>Rittenadministratie · Google Drive</b><small>Dagelijks om 23.59 uur bij afgeronde ritten. Leesbare CSV en PDF, inclusief privéritten.</small><small id="dailyStatus"></small></div>
   <div class="pwa-card"><b>☁️ Versleutelde Google Drive-back-up</b><small id="backupStatusText">Configureer Google Drive in de add-onconfiguratie. Stel backup_retention_days in op 0 om back-ups onbeperkt te bewaren.</small><div class="settings-actions"><button class="pwa-install" type="button" onclick="runBackupNow()">Nu back-up maken</button></div></div>
   <div class="pwa-card"><b>📲 Zelfstandige iPhone-app</b><small id="pwaInstallText">Installeer Rit & Tank op je beginscherm voor een eigen icoon, fullscreen weergave en een offline beschikbare app-interface.</small><div class="settings-actions"><button class="pwa-install" id="pwaInstallButton" type="button" onclick="installPwa()">Zet op beginscherm</button><button class="linkbtn" id="standaloneLogoutButton" style="display:none;font:inherit" type="button" onclick="logoutStandalone()">Uitloggen</button></div></div>
   <div class="tech" id="techStatus"></div>
@@ -4335,7 +4376,7 @@ let fuelDraft = null;
 function resetFuelPhoto(){
   $('fuelCamera').value='';
   $('scanStatus').textContent='';
-  $('scanFuel').disabled=false;
+  $('needReceipt').close();
   $('fuelPrompt').close();
   fuelDraft=null;
 }
@@ -4350,7 +4391,7 @@ async function chooseFuelPhoto(accepted){
   if(!accepted || !file || !draft) return;
   clearFuelConflictWarning();
   draft.processing=true;
-  $('scanFuel').disabled=$('fuelSaveButton').disabled=true;
+  $('fuelSaveButton').disabled=true;
   $('scanStatus').textContent='Foto verwerken…';
   try {
     const photo=await imageAsJpeg(file);
@@ -4361,8 +4402,9 @@ async function chooseFuelPhoto(accepted){
     if(draft===fuelDraft) $('scanStatus').textContent=error.message;
   } finally {
     draft.processing=false;
-    if(draft===fuelDraft) $('scanFuel').disabled=$('fuelSaveButton').disabled=false;
+    if(draft===fuelDraft) $('fuelSaveButton').disabled=false;
   }
+  if(draft===fuelDraft && draft.photo)await saveFuel();
 }
 function openFuel(){
  if(!DATA)return;
@@ -4402,7 +4444,7 @@ async function submitFuel(payload){
  const draft=fuelDraft;
  if(!draft || draft.saving || draft.processing)return;
  draft.saving=true;
- $('scanFuel').disabled=$('fuelSaveButton').disabled=true;
+ $('fuelSaveButton').disabled=true;
  payload.submission=draft.token;
  payload.receipt_data_url=draft.photo;
  try{
@@ -4418,10 +4460,12 @@ async function submitFuel(payload){
   toast(error.message,true);
  } finally {
   draft.saving=false;
-  if(draft===fuelDraft) $('scanFuel').disabled=$('fuelSaveButton').disabled=false;
+  if(draft===fuelDraft) $('fuelSaveButton').disabled=false;
  }
 }
 async function saveFuel(){
+ if(!fuelDraft || fuelDraft.processing || fuelDraft.saving)return;
+ if(!fuelDraft.photo){$('needReceipt').showModal();return}
  clearFuelConflictWarning();
  const odo=fuelNumber('odometer'),lc=fuelNumber('liters'),pm=fuelNumber('price'),date=$('fuelDate').value;
  let error='';
@@ -4469,7 +4513,7 @@ async function removeKnownPlace(id){if(!confirm('Deze bekende plek verwijderen? 
 
 async function loadLocationEntities(){let sel=$('setLocationEntity'),asel=$('setAssistantLocation'),saved=savedLocationFallback(),asaved=DATA?.settings?.assistant_location_entity||'';sel.innerHTML='<option value="">Geen — alleen GPS van browser</option>';asel.innerHTML='<option value="">Kies person/device_tracker</option>';let entities=[];try{entities=(await api('api/location/entities')).entities||[]}catch(e){toast('Locatielijst niet beschikbaar; opgeslagen keuzes blijven behouden.',true)}for(let [target,value] of [[sel,saved],[asel,asaved]]){for(let x of entities){let o=document.createElement('option');o.value=x.entity_id;o.textContent=`${x.name} (${x.entity_id})`;target.appendChild(o)}if(value&&!entities.some(x=>x.entity_id===value)){let o=document.createElement('option');o.value=value;o.textContent=value+' (opgeslagen; nu niet beschikbaar)';target.appendChild(o)}target.value=value}}
 async function loadNotifyServices(){let sel=$('setAssistantNotify'),saved=DATA?.settings?.assistant_notify_service||'';sel.innerHTML='<option value="">Kies mobiele meldingsservice</option>';try{let r=await api('api/notify/services');(r.services||[]).forEach(x=>{let o=document.createElement('option');o.value=x.service;o.textContent=`${x.name} (${x.service})`;sel.appendChild(o)});sel.value=saved}catch(e){let o=document.createElement('option');o.textContent='Meldingsservices niet beschikbaar';o.disabled=true;sel.appendChild(o)}}
-async function openSettings(){$('administrationStatus').textContent=`Gereden sinds start administratie: ${fmt(DATA.administration_km||0,1)} km · Actuele kilometerstand auto: ${DATA.current_odometer==null?'—':fmt(DATA.current_odometer,1)} km`;$('setKmRate').value=String(DATA.settings.km_reimbursement_rate??'0.25').replace('.',',');$('setVehicle').value=DATA.settings.vehicle_name;$('setFuel').value=DATA.settings.fuel_type;$('setTankCapacity').value=String(DATA.settings.tank_capacity_l||'').replace('.',',');$('setCurrency').value=DATA.settings.currency;$('setDriver').value=DATA.settings.driver_name||'';$('setCompany').value=DATA.settings.company_name||'';$('setMake').value=DATA.settings.vehicle_make||'';$('setModel').value=DATA.settings.vehicle_model||'';$('setPlate').value=DATA.settings.license_plate||'';$('setPeriodFrom').value=DATA.settings.vehicle_period_from||'';$('setPeriodTo').value=DATA.settings.vehicle_period_to||'';$('setInitial').value=DATA.current_odometer??'';$('initialWrap').style.display=DATA.has_events?'none':'block';$('setAssistantEnabled').checked=String(DATA.settings.assistant_enabled||'0')==='1';$('setAssistantSyncZones').checked=String(DATA.settings.assistant_sync_zones||'1')!=='0';$('setAssistantUnknown').checked=String(DATA.settings.assistant_unknown_stops||'1')!=='0';$('setAssistantStopMin').value=DATA.settings.assistant_unknown_stop_minutes||4;$('setAssistantFastStop').value=DATA.settings.assistant_fast_stop_seconds||30;$('setAssistantMinTrip').value=DATA.settings.assistant_min_trip_m||500;$('setDistanceLearning').checked=String(DATA.settings.distance_learning_enabled||'1')==='1';let calibration=DATA.business?.calibration||{};$('calibrationStatus').textContent=`${calibration.samples||0} gecontroleerde trajecten · ${calibration.ready?'correctie '+((calibration.factor-1)*100).toFixed(1)+'%':'nog geen stabiele correctie (minimaal 5 trajecten)'}`;let ar=DATA.business?.assistant?.runtime||{},ac=DATA.business?.assistant?.config||{},bs=DATA.app?.backup||{};$('backupStatusText').textContent=!bs.enabled?'Back-up staat uit in de add-onconfiguratie.':!bs.configured?'Vul Drive-map, Google-inloggegevens en een back-upwachtwoord van minimaal 12 tekens in.':bs.last_error?`Laatste fout: ${bs.last_error}`:bs.last_ok_at?`Laatste back-up: ${bs.last_ok_at} · ${bs.last_file}`:`Gereed · dagelijks vanaf ${String(bs.hour).padStart(2,'0')}:00 · ${bs.retention_days===0?'onbeperkt bewaren':bs.retention_days+' dagen bewaren'}.`;$('techStatus').innerHTML=`Google Places + ritlocaties: <b class="${DATA.app.places_enabled?'badge-ok':'badge-off'}">${DATA.app.places_enabled?'API-key actief':'API-key ontbreekt'}</b><br>Voor zakelijke adressen ook Geocoding API inschakelen.<br>Zoekradius: ${DATA.app.places_radius_m} m · maximaal ${DATA.app.places_max_results} resultaten<br>Bekende plekken: ${(DATA.business?.known_places||[]).length}<br>Ritassistent WebSocket: <b class="${ar.ws_connected?'badge-ok':'badge-off'}">${ar.ws_connected?'verbonden':'niet verbonden'}</b>${ar.last_error?`<br>Laatste melding: ${esc(ar.last_error)}`:''}<br>PWA: <b class="${PWA_WORKER_READY?'badge-ok':'badge-off'}">${isStandalone()?'geïnstalleerd':PWA_WORKER_READY?'offline gereed':'HTTPS vereist'}</b><br>Versie ${DATA.app.version}`;updatePwaInstallUi();await loadLocationEntities();await loadNotifyServices();openModal('settingsModal')}
+async function openSettings(){$('administrationStatus').textContent=`Gereden sinds start administratie: ${fmt(DATA.administration_km||0,1)} km · Actuele kilometerstand auto: ${DATA.current_odometer==null?'—':fmt(DATA.current_odometer,1)} km`;$('setKmRate').value=String(DATA.settings.km_reimbursement_rate??'0.25').replace('.',',');$('setVehicle').value=DATA.settings.vehicle_name;$('setFuel').value=DATA.settings.fuel_type;$('setTankCapacity').value=String(DATA.settings.tank_capacity_l||'').replace('.',',');$('setCurrency').value=DATA.settings.currency;$('setDriver').value=DATA.settings.driver_name||'';$('setCompany').value=DATA.settings.company_name||'';$('setMake').value=DATA.settings.vehicle_make||'';$('setModel').value=DATA.settings.vehicle_model||'';$('setPlate').value=DATA.settings.license_plate||'';$('setPeriodFrom').value=DATA.settings.vehicle_period_from||'';$('setPeriodTo').value=DATA.settings.vehicle_period_to||'';$('setInitial').value=DATA.current_odometer??'';$('initialWrap').style.display=DATA.has_events?'none':'block';$('setAssistantEnabled').checked=String(DATA.settings.assistant_enabled||'0')==='1';$('setAssistantSyncZones').checked=String(DATA.settings.assistant_sync_zones||'1')!=='0';$('setAssistantUnknown').checked=String(DATA.settings.assistant_unknown_stops||'1')!=='0';$('setAssistantStopMin').value=DATA.settings.assistant_unknown_stop_minutes||4;$('setAssistantFastStop').value=DATA.settings.assistant_fast_stop_seconds||30;$('setAssistantMinTrip').value=DATA.settings.assistant_min_trip_m||500;$('setDistanceLearning').checked=String(DATA.settings.distance_learning_enabled||'1')==='1';let calibration=DATA.business?.calibration||{};$('calibrationStatus').textContent=`${calibration.samples||0} gecontroleerde trajecten · ${calibration.ready?'correctie '+((calibration.factor-1)*100).toFixed(1)+'%':'nog geen stabiele correctie (minimaal 5 trajecten)'}`;let ar=DATA.business?.assistant?.runtime||{},ac=DATA.business?.assistant?.config||{},bs=DATA.app?.backup||{};$('dailyStatus').textContent=bs.daily_status;$('backupStatusText').textContent=!bs.enabled?'Back-up staat uit in de add-onconfiguratie.':!bs.configured?'Vul Drive-map, Google-inloggegevens en een back-upwachtwoord van minimaal 12 tekens in.':bs.last_error?`Laatste fout: ${bs.last_error}`:bs.last_ok_at?`Laatste back-up: ${bs.last_ok_at} · ${bs.last_file}`:`Gereed · dagelijks vanaf ${String(bs.hour).padStart(2,'0')}:00 · ${bs.retention_days===0?'onbeperkt bewaren':bs.retention_days+' dagen bewaren'}.`;$('techStatus').innerHTML=`Google Places + ritlocaties: <b class="${DATA.app.places_enabled?'badge-ok':'badge-off'}">${DATA.app.places_enabled?'API-key actief':'API-key ontbreekt'}</b><br>Voor zakelijke adressen ook Geocoding API inschakelen.<br>Zoekradius: ${DATA.app.places_radius_m} m · maximaal ${DATA.app.places_max_results} resultaten<br>Bekende plekken: ${(DATA.business?.known_places||[]).length}<br>Ritassistent WebSocket: <b class="${ar.ws_connected?'badge-ok':'badge-off'}">${ar.ws_connected?'verbonden':'niet verbonden'}</b>${ar.last_error?`<br>Laatste melding: ${esc(ar.last_error)}`:''}<br>PWA: <b class="${PWA_WORKER_READY?'badge-ok':'badge-off'}">${isStandalone()?'geïnstalleerd':PWA_WORKER_READY?'offline gereed':'HTTPS vereist'}</b><br>Versie ${DATA.app.version}`;updatePwaInstallUi();await loadLocationEntities();await loadNotifyServices();openModal('settingsModal')}
 let ADMIN_RESET_TOKEN='',ADMIN_RESET_BUSY=false;
 function resetOdometerValue(){
   let value=$('resetOdometer').value.trim();

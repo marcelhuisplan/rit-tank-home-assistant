@@ -87,14 +87,16 @@ async function run(browser, name, width, height, pwa, index) {
   await open();
   const scan=async()=>{
     const chooser=page.waitForEvent('filechooser');
-    await el('#scanFuel').click();
+    await el('#fuelSaveButton').click();
+    await el('#needReceipt').getByText('Camera openen').click();
     await (await chooser).setFiles('data/receipts/fuel_1.jpg');
     await el('#fuelPrompt').waitFor();
   };
   assert.equal(await el('#fuelCamera').getAttribute('capture'),'environment');
   await el('#fuelStation').fill('Teststation');
   const cancelled=page.waitForEvent('filechooser');
-  await el('#scanFuel').click();
+  await el('#fuelSaveButton').click();
+    await el('#needReceipt').getByText('Camera openen').click();
   await (await cancelled).setFiles([]);
   assert(!await el('#fuelPrompt').isVisible());
   assert.equal(await el('#fuelStation').inputValue(),'Teststation');
@@ -103,28 +105,27 @@ async function run(browser, name, width, height, pwa, index) {
   await el('#fuelPrompt').getByText('Nee').click();
   assert.equal(await el('#fuelStation').inputValue(),'Teststation');
   assert.equal(await el('#scanStatus').innerText(),'');
-  await scan();
-  await el('#fuelPrompt').getByText('Ja').click();
-  await page.getByText(/Bon klaar/).waitFor();
-  await close();
+  assert.equal(await el('#scanFuel').count(),0);
+  assert.equal(await el('#fuelSaveButton').innerText(),'OPSLAAN');
   assert.equal(await rows.count(),before);
-  await open();
-  assert.equal(await el('#scanStatus').innerText(),'');
   await el('#fuelOdo').fill(String(3200+index*500));
   await el('#fuelLitersInput').fill('3000');
   await el('#fuelPriceInput').fill('2000');
   await el('#fuelDate').fill('2026-03-08T'+String(8+index).padStart(2,'0')+':00');
+  await el('#fuelSaveButton').click();
+  await el('#needReceipt').waitFor();
+  await shot('verplicht');
+  await el('#needReceipt').getByText('Annuleren').click();
+  assert.equal(await rows.count(),before);
+  if(index===0)await page.route('**/api/fuel',route=>route.fulfill({status:503,json:{error:'Testfout'}}),{times:1});
   await scan();
   await el('#fuelPrompt').getByText('Ja').click();
-  await page.getByText(/Bon klaar/).waitFor();
   if(index===0){
-    await page.route('**/api/fuel',route=>route.fulfill({status:503,json:{error:'Testfout'}}),{times:1});
-    await el('#fuelSaveButton').click();
     await page.getByText('Testfout',{exact:true}).waitFor();
     assert(await el('#fuelModal').isVisible());
     assert.equal(await rows.count(),before);
+    await el('#fuelSaveButton').evaluate(b=>{b.click();b.click()});
   }
-  await el('#fuelSaveButton').evaluate(b=>{b.click();b.click()});
   await rows.nth(before).waitFor();
   await page.reload();
   await rows.nth(before).waitFor();

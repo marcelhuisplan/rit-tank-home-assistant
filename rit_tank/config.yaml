@@ -1,5 +1,5 @@
 name: Rit & Tank
-version: '34.10'
+version: '34.11'
 slug: rit_tank
 description: Zelfstandige beveiligde Rit & Tank-PWA met eigen database, HTTPS-login,
   GPS-afstandsschatting, Home Assistant-koppeling, fiscale PDF en tankbon-foto.
@@ -37,6 +37,8 @@ options:
   standalone_enabled: false
   standalone_password: ''
   standalone_session_days: 30
+  daily_reports_enabled: true
+  daily_reports_folder: ''
   google_drive_enabled: false
   google_drive_folder_id: ''
   google_drive_service_account_json: ''
@@ -60,6 +62,8 @@ schema:
   standalone_enabled: bool
   standalone_password: password
   standalone_session_days: int(1,90)
+  daily_reports_enabled: bool?
+  daily_reports_folder: str?
   google_drive_enabled: bool
   google_drive_folder_id: str
   google_drive_service_account_json: password
