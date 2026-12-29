@@ -152,6 +152,18 @@ async function run(browser, name, width, height, pwa, index) {
   assert.equal(receipt.headers()['content-type'],'image/jpeg');
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
   await shot('tanken');
+  await page.evaluate(()=>openSettings());
+  await el('#dailyToday').click();
+  await page.waitForFunction(()=>document.querySelector('#dailyResult').textContent.includes('staan in Drive'));
+  assert.match(await el('#dailyLast').innerText(),/om [0-9]{2}:[0-9]{2}/);
+  assert.match(await el('#dailyNext').innerText(),/23.59/);
+  assert.equal(await el('#dailyFolder').getAttribute('href'),'https://drive.google.com/drive/folders/demo');
+  await el('#dailyCard').evaluate(e=>e.scrollIntoView({block:'center'}));
+  await shot('drive');
+  page.once('dialog', d=>d.accept());
+  await el('#dailyMissing').click();
+  await page.waitForFunction(()=>document.querySelector('#dailyResult').textContent.includes('Dagen aangevuld: 3'));
+  assert(await el('#dailyCard').evaluate(e=>e.scrollWidth<=e.clientWidth));
   assert.deepEqual(errors,[]);
   console.log('PASS',name,width,pwa);
   await page.close();

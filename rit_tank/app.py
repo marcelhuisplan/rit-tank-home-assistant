@@ -54,7 +54,7 @@ def administration_serialized(function):
             return function(*args, **kwargs)
     return wrapped
 
-APP_VERSION = '34.11'
+APP_VERSION = '34.12'
 SESSION_COOKIE = 'rit_tank_session'
 LOGIN_LOCK = threading.RLock()
 BACKUP_LOCK = threading.Lock()
@@ -1348,18 +1348,64 @@ def backup_config() -> dict[str, Any]:
     }
 
 
+DAILY_JOB = {'busy':False, 'message':''}
+
+
+def start_daily(mode):
+    global DAILY_JOB
+    if mode not in ('today','missing'):
+        raise ValueError('Kies een geldige rapportactie.')
+    if not backup_status()['daily_ready']:
+        raise ValueError('Controleer de instellingen van het dagarchief.')
+    if not BACKUP_LOCK.acquire(blocking=False):
+        raise ValueError('Er loopt al een back-up. Probeer het straks opnieuw.')
+    DAILY_JOB = {'busy':True,'message':'Drive controleren en dagrapporten opslaan…'}
+
+    def worker():
+        global DAILY_JOB
+        message = 'Opslaan mislukt. Probeer opnieuw.'
+        try:
+            message = daily.run(sys.modules[__name__],now_local(),mode)
+        except Exception:
+            print('Handmatige rapportactie mislukt.',flush=True)
+        finally:
+            DAILY_JOB = {'busy':False,'message':message}
+            BACKUP_LOCK.release()
+    try:
+        threading.Thread(target=worker,daemon=True).start()
+    except Exception:
+        DAILY_JOB = {'busy':False,'message':'Starten mislukt.'}
+        BACKUP_LOCK.release()
+        raise
+    return backup_status()
+
+
 def backup_status() -> dict[str, Any]:
     cfg = backup_config()
     state = assistant_state_get('backup_status', {}) or {}
     archive = assistant_state_get('daily_archive',{}) or {}
     if archive.get('folder')!=cfg['daily_folder']:
         archive={}
+    folder = cfg['daily_folder']
+    valid = bool(re.fullmatch('[a-zA-Z0-9_-]+',folder))
+    ready = bool(cfg['daily'] and cfg['oauth'] and valid)
+    now = now_local()
+    next_day = now.date()+timedelta(days=int((now.hour,now.minute)>=(23,59)))
+    last = 'Nog geen dagrapport opgeslagen'
+    if archive.get('last_ok_at'):
+        last = datetime.fromisoformat(archive['last_ok_at']).strftime('%d-%m-%Y om %H:%M')
+    elif archive.get('last'):
+        last = 'Rapport van '+archive['last']+' (tijd onbekend)'
     return {
-        'daily_status': ('Uitgeschakeld' if not cfg['daily'] else
-                         'Vul de Drive-map en Google OAuth in bij de app-configuratie.' if not cfg['oauth'] or not cfg['daily_folder'] else
-                         'Upload mislukt. Controleer de map en Google-toegang. Nieuwe poging volgt.' if archive.get('error') else
-                         'Laatst opgeslagen dag: '+archive['last'] if archive.get('last') else
-                         'Ingeschakeld · nog geen dag opgeslagen.'),
+        'daily_ready':ready,
+        'daily_url':'https://drive.google.com/drive/folders/'+folder if valid else '',
+        'daily_last':last,
+        'daily_next':next_day.strftime('%d-%m-%Y om 23.59 uur') if ready else 'Niet gepland',
+        'daily_job':DAILY_JOB,
+        'daily_error':bool(archive.get('error')),
+        'daily_status': ('Automatisch opslaan uit' if not cfg['daily'] else
+                         'Vul de rapportmap en Google OAuth in bij de app-configuratie.' if not ready else
+                         'Automatisch opslaan aan'),
         'enabled': cfg['enabled'],
         'configured': bool(cfg['enabled'] and cfg['folder_id'] and (cfg['credentials'] or cfg['oauth']) and len(cfg['password']) >= 12),
         'hour': cfg['hour'],
@@ -3478,7 +3524,17 @@ body .hero.vehicle-dashboard{background:radial-gradient(ellipse at 75% 22%,#304e
     <div class="settings-actions"><button class="linkbtn" style="font:inherit" onclick="testAssistantNotification()">🔔 Test melding</button><button class="linkbtn" style="font:inherit" onclick="syncAssistantZones()">📍 Zones synchroniseren</button></div>
   </div>
   <div class="field" id="initialWrap"><label>Begin-kilometerstand</label><input id="setInitial" type="number" inputmode="decimal" step="0.1"><div style="font-size:11px;color:var(--muted);margin-top:5px">Alleen van toepassing als er nog geen registraties zijn.</div></div>
-  <div class="pwa-card"><b>Rittenadministratie · Google Drive</b><small>Dagelijks om 23.59 uur bij afgeronde ritten. Leesbare CSV en PDF, inclusief privéritten.</small><small id="dailyStatus"></small></div>
+  <div class="pwa-card" id="dailyCard" style="display:grid;gap:9px;grid-template-columns:minmax(0,1fr)">
+    <b>☁️ Rittenadministratie · Google Drive</b>
+    <strong id="dailyStatus" style="font-size:14px"></strong>
+    <small id="dailyLast"></small><small id="dailyNext"></small>
+    <small>Alle afgeronde ritten, ook privé, als leesbare CSV en PDF. Dagen zonder ritten worden overgeslagen.</small>
+    <button class="pwa-install" style="background:#bf2435;color:white;border-color:#ef6471" type="button" id="dailyToday" onclick="runDaily('today')">Nu CSV + PDF opslaan</button>
+    <a class="pwa-install" style="text-align:center;text-decoration:none" id="dailyFolder" target="_blank" rel="noopener noreferrer">📁 Google Drive-map openen</a>
+    <button class="pwa-install" type="button" id="dailyMissing" onclick="runDaily('missing')">🕒 Ontbrekende dagen alsnog opslaan</button>
+    <small role="status" id="dailyResult"></small>
+  </div>
+
   <div class="pwa-card"><b>☁️ Versleutelde Google Drive-back-up</b><small id="backupStatusText">Configureer Google Drive in de add-onconfiguratie. Stel backup_retention_days in op 0 om back-ups onbeperkt te bewaren.</small><div class="settings-actions"><button class="pwa-install" type="button" onclick="runBackupNow()">Nu back-up maken</button></div></div>
   <div class="pwa-card"><b>📲 Zelfstandige iPhone-app</b><small id="pwaInstallText">Installeer Rit & Tank op je beginscherm voor een eigen icoon, fullscreen weergave en een offline beschikbare app-interface.</small><div class="settings-actions"><button class="pwa-install" id="pwaInstallButton" type="button" onclick="installPwa()">Zet op beginscherm</button><button class="linkbtn" id="standaloneLogoutButton" style="display:none;font:inherit" type="button" onclick="logoutStandalone()">Uitloggen</button></div></div>
   <div class="tech" id="techStatus"></div>
@@ -4552,7 +4608,7 @@ async function removeKnownPlace(id){if(!confirm('Deze bekende plek verwijderen? 
 
 async function loadLocationEntities(){let sel=$('setLocationEntity'),asel=$('setAssistantLocation'),saved=savedLocationFallback(),asaved=DATA?.settings?.assistant_location_entity||'';sel.innerHTML='<option value="">Geen — alleen GPS van browser</option>';asel.innerHTML='<option value="">Kies person/device_tracker</option>';let entities=[];try{entities=(await api('api/location/entities')).entities||[]}catch(e){toast('Locatielijst niet beschikbaar; opgeslagen keuzes blijven behouden.',true)}for(let [target,value] of [[sel,saved],[asel,asaved]]){for(let x of entities){let o=document.createElement('option');o.value=x.entity_id;o.textContent=`${x.name} (${x.entity_id})`;target.appendChild(o)}if(value&&!entities.some(x=>x.entity_id===value)){let o=document.createElement('option');o.value=value;o.textContent=value+' (opgeslagen; nu niet beschikbaar)';target.appendChild(o)}target.value=value}}
 async function loadNotifyServices(){let sel=$('setAssistantNotify'),saved=DATA?.settings?.assistant_notify_service||'';sel.innerHTML='<option value="">Kies mobiele meldingsservice</option>';try{let r=await api('api/notify/services');(r.services||[]).forEach(x=>{let o=document.createElement('option');o.value=x.service;o.textContent=`${x.name} (${x.service})`;sel.appendChild(o)});sel.value=saved}catch(e){let o=document.createElement('option');o.textContent='Meldingsservices niet beschikbaar';o.disabled=true;sel.appendChild(o)}}
-async function openSettings(){$('administrationStatus').textContent=`Gereden sinds start administratie: ${fmt(DATA.administration_km||0,1)} km · Actuele kilometerstand auto: ${DATA.current_odometer==null?'—':fmt(DATA.current_odometer,1)} km`;$('setKmRate').value=String(DATA.settings.km_reimbursement_rate??'0.25').replace('.',',');$('setVehicle').value=DATA.settings.vehicle_name;$('setFuel').value=DATA.settings.fuel_type;$('setTankCapacity').value=String(DATA.settings.tank_capacity_l||'').replace('.',',');$('setCurrency').value=DATA.settings.currency;$('setDriver').value=DATA.settings.driver_name||'';$('setCompany').value=DATA.settings.company_name||'';$('setMake').value=DATA.settings.vehicle_make||'';$('setModel').value=DATA.settings.vehicle_model||'';$('setPlate').value=DATA.settings.license_plate||'';$('setPeriodFrom').value=DATA.settings.vehicle_period_from||'';$('setPeriodTo').value=DATA.settings.vehicle_period_to||'';$('setInitial').value=DATA.current_odometer??'';$('initialWrap').style.display=DATA.has_events?'none':'block';$('setAssistantEnabled').checked=String(DATA.settings.assistant_enabled||'0')==='1';$('setAssistantSyncZones').checked=String(DATA.settings.assistant_sync_zones||'1')!=='0';$('setAssistantUnknown').checked=String(DATA.settings.assistant_unknown_stops||'1')!=='0';$('setAssistantStopMin').value=DATA.settings.assistant_unknown_stop_minutes||4;$('setAssistantFastStop').value=DATA.settings.assistant_fast_stop_seconds||30;$('setAssistantMinTrip').value=DATA.settings.assistant_min_trip_m||500;$('setDistanceLearning').checked=String(DATA.settings.distance_learning_enabled||'1')==='1';let calibration=DATA.business?.calibration||{};$('calibrationStatus').textContent=`${calibration.samples||0} gecontroleerde trajecten · ${calibration.ready?'correctie '+((calibration.factor-1)*100).toFixed(1)+'%':'nog geen stabiele correctie (minimaal 5 trajecten)'}`;let ar=DATA.business?.assistant?.runtime||{},ac=DATA.business?.assistant?.config||{},bs=DATA.app?.backup||{};$('dailyStatus').textContent=bs.daily_status;$('backupStatusText').textContent=!bs.enabled?'Back-up staat uit in de add-onconfiguratie.':!bs.configured?'Vul Drive-map, Google-inloggegevens en een back-upwachtwoord van minimaal 12 tekens in.':bs.last_error?`Laatste fout: ${bs.last_error}`:bs.last_ok_at?`Laatste back-up: ${bs.last_ok_at} · ${bs.last_file}`:`Gereed · dagelijks vanaf ${String(bs.hour).padStart(2,'0')}:00 · ${bs.retention_days===0?'onbeperkt bewaren':bs.retention_days+' dagen bewaren'}.`;$('techStatus').innerHTML=`Google Places + ritlocaties: <b class="${DATA.app.places_enabled?'badge-ok':'badge-off'}">${DATA.app.places_enabled?'API-key actief':'API-key ontbreekt'}</b><br>Voor zakelijke adressen ook Geocoding API inschakelen.<br>Zoekradius: ${DATA.app.places_radius_m} m · maximaal ${DATA.app.places_max_results} resultaten<br>Bekende plekken: ${(DATA.business?.known_places||[]).length}<br>Ritassistent WebSocket: <b class="${ar.ws_connected?'badge-ok':'badge-off'}">${ar.ws_connected?'verbonden':'niet verbonden'}</b>${ar.last_error?`<br>Laatste melding: ${esc(ar.last_error)}`:''}<br>PWA: <b class="${PWA_WORKER_READY?'badge-ok':'badge-off'}">${isStandalone()?'geïnstalleerd':PWA_WORKER_READY?'offline gereed':'HTTPS vereist'}</b><br>Versie ${DATA.app.version}`;updatePwaInstallUi();await loadLocationEntities();await loadNotifyServices();openModal('settingsModal')}
+async function openSettings(){$('administrationStatus').textContent=`Gereden sinds start administratie: ${fmt(DATA.administration_km||0,1)} km · Actuele kilometerstand auto: ${DATA.current_odometer==null?'—':fmt(DATA.current_odometer,1)} km`;$('setKmRate').value=String(DATA.settings.km_reimbursement_rate??'0.25').replace('.',',');$('setVehicle').value=DATA.settings.vehicle_name;$('setFuel').value=DATA.settings.fuel_type;$('setTankCapacity').value=String(DATA.settings.tank_capacity_l||'').replace('.',',');$('setCurrency').value=DATA.settings.currency;$('setDriver').value=DATA.settings.driver_name||'';$('setCompany').value=DATA.settings.company_name||'';$('setMake').value=DATA.settings.vehicle_make||'';$('setModel').value=DATA.settings.vehicle_model||'';$('setPlate').value=DATA.settings.license_plate||'';$('setPeriodFrom').value=DATA.settings.vehicle_period_from||'';$('setPeriodTo').value=DATA.settings.vehicle_period_to||'';$('setInitial').value=DATA.current_odometer??'';$('initialWrap').style.display=DATA.has_events?'none':'block';$('setAssistantEnabled').checked=String(DATA.settings.assistant_enabled||'0')==='1';$('setAssistantSyncZones').checked=String(DATA.settings.assistant_sync_zones||'1')!=='0';$('setAssistantUnknown').checked=String(DATA.settings.assistant_unknown_stops||'1')!=='0';$('setAssistantStopMin').value=DATA.settings.assistant_unknown_stop_minutes||4;$('setAssistantFastStop').value=DATA.settings.assistant_fast_stop_seconds||30;$('setAssistantMinTrip').value=DATA.settings.assistant_min_trip_m||500;$('setDistanceLearning').checked=String(DATA.settings.distance_learning_enabled||'1')==='1';let calibration=DATA.business?.calibration||{};$('calibrationStatus').textContent=`${calibration.samples||0} gecontroleerde trajecten · ${calibration.ready?'correctie '+((calibration.factor-1)*100).toFixed(1)+'%':'nog geen stabiele correctie (minimaal 5 trajecten)'}`;let ar=DATA.business?.assistant?.runtime||{},ac=DATA.business?.assistant?.config||{},bs=DATA.app?.backup||{};renderDaily(bs);refreshDaily();$('backupStatusText').textContent=!bs.enabled?'Back-up staat uit in de add-onconfiguratie.':!bs.configured?'Vul Drive-map, Google-inloggegevens en een back-upwachtwoord van minimaal 12 tekens in.':bs.last_error?`Laatste fout: ${bs.last_error}`:bs.last_ok_at?`Laatste back-up: ${bs.last_ok_at} · ${bs.last_file}`:`Gereed · dagelijks vanaf ${String(bs.hour).padStart(2,'0')}:00 · ${bs.retention_days===0?'onbeperkt bewaren':bs.retention_days+' dagen bewaren'}.`;$('techStatus').innerHTML=`Google Places + ritlocaties: <b class="${DATA.app.places_enabled?'badge-ok':'badge-off'}">${DATA.app.places_enabled?'API-key actief':'API-key ontbreekt'}</b><br>Voor zakelijke adressen ook Geocoding API inschakelen.<br>Zoekradius: ${DATA.app.places_radius_m} m · maximaal ${DATA.app.places_max_results} resultaten<br>Bekende plekken: ${(DATA.business?.known_places||[]).length}<br>Ritassistent WebSocket: <b class="${ar.ws_connected?'badge-ok':'badge-off'}">${ar.ws_connected?'verbonden':'niet verbonden'}</b>${ar.last_error?`<br>Laatste melding: ${esc(ar.last_error)}`:''}<br>PWA: <b class="${PWA_WORKER_READY?'badge-ok':'badge-off'}">${isStandalone()?'geïnstalleerd':PWA_WORKER_READY?'offline gereed':'HTTPS vereist'}</b><br>Versie ${DATA.app.version}`;updatePwaInstallUi();await loadLocationEntities();await loadNotifyServices();openModal('settingsModal')}
 let ADMIN_RESET_TOKEN='',ADMIN_RESET_BUSY=false;
 function resetOdometerValue(){
   let value=$('resetOdometer').value.trim();
@@ -4586,6 +4642,40 @@ async function submitAdministrationReset(){
   finally{ADMIN_RESET_BUSY=false;updateAdministrationReset()}
 }
 async function saveSettings(){let payload={km_reimbursement_rate:$('setKmRate').value,location_fallback_entity:$('setLocationEntity').value||'',distance_learning_enabled:$('setDistanceLearning').checked?'1':'0',vehicle_name:$('setVehicle').value,fuel_type:$('setFuel').value,tank_capacity_l:$('setTankCapacity').value,currency:$('setCurrency').value,driver_name:$('setDriver').value,company_name:$('setCompany').value,vehicle_make:$('setMake').value,vehicle_model:$('setModel').value,license_plate:$('setPlate').value,vehicle_period_from:$('setPeriodFrom').value,vehicle_period_to:$('setPeriodTo').value,initial_odometer:$('setInitial').value,assistant_enabled:$('setAssistantEnabled').checked?'1':'0',assistant_location_entity:$('setAssistantLocation').value||'',assistant_notify_service:$('setAssistantNotify').value||'',assistant_sync_zones:$('setAssistantSyncZones').checked?'1':'0',assistant_unknown_stops:$('setAssistantUnknown').checked?'1':'0',assistant_unknown_stop_minutes:$('setAssistantStopMin').value||4,assistant_fast_stop_seconds:$('setAssistantFastStop').value||30,assistant_check_seconds:'10',assistant_min_trip_m:$('setAssistantMinTrip').value||500};try{await api('api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});closeModal('settingsModal');toast('Instellingen opgeslagen');reloadData()}catch(e){toast(e.message,true)}}
+let dailyTimer, dailyRequest=0;
+function renderDaily(bs){
+  const job=bs.daily_job||{};
+  $('dailyStatus').textContent=(bs.daily_ready?'● ':'')+bs.daily_status;
+  $('dailyStatus').style.color=bs.daily_ready?'#b8dc76':'';
+  $('dailyLast').textContent='Laatste geslaagde back-up: '+bs.daily_last;
+  $('dailyNext').textContent='Volgende controle: '+bs.daily_next;
+  $('dailyFolder').style.display=bs.daily_url?'block':'none';
+  $('dailyFolder').href=bs.daily_url||'';
+  $('dailyToday').disabled=$('dailyMissing').disabled=!bs.daily_ready||!!job.busy;
+  $('dailyResult').textContent=job.message||'';
+  if(bs.daily_error&&!job.busy&&!job.message?.includes('mislukt'))$('dailyResult').textContent+=' Eerdere upload mislukt. Probeer die actie opnieuw.';
+}
+async function refreshDaily(mode){
+  clearTimeout(dailyTimer);
+  const request=++dailyRequest;
+  try{
+    const bs=await api('api/backup/daily',mode?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode})}:{});
+    if(request!==dailyRequest)return;
+    DATA.app.backup=bs;
+    renderDaily(bs);
+    if(bs.daily_job.busy)dailyTimer=setTimeout(()=>refreshDaily(),1500);
+  }catch(e){
+    if(request!==dailyRequest)return;
+    renderDaily(DATA.app.backup);
+    $('dailyResult').textContent=e.message+' Open Instellingen opnieuw om de status te controleren.';
+  }
+}
+function runDaily(mode){
+  if(mode==='missing'&&!confirm('Ontbrekende CSV- en PDF-bestanden van alle eerdere dagen aanvullen in Google Drive? Ook privéritten worden opgeslagen.'))return;
+  $('dailyToday').disabled=$('dailyMissing').disabled=true;
+  $('dailyResult').textContent='Drive controleren…';
+  refreshDaily(mode);
+}
 async function runBackupNow(){toast('Versleutelde Drive-back-up maken…');try{let r=await api('api/backup/run',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});toast(`Back-up gemaakt · ${r.last_file}`);await reloadData();openSettings()}catch(e){toast(e.message,true)}}
 async function loadDiagnosticLog(){try{let report=await api('api/assistant/diagnostics');$('diagnosticText').value=JSON.stringify(report,null,2);$('diagnosticStatus').textContent=`Opgehaald: ${report.generated_at} · ${report.events.length} gebeurtenissen. Je kunt nu kopiëren of downloaden.`}catch(e){$('diagnosticStatus').textContent='Ophalen mislukt. Controleer je verbinding en probeer opnieuw.'}}
 async function copyDiagnosticLog(){let el=$('diagnosticText');if(!el.value){toast('Klik eerst op Log ophalen / vernieuwen',true);return}try{await navigator.clipboard.writeText(el.value);$('diagnosticStatus').textContent='Log gekopieerd. Je kunt hem nu in het gesprek plakken.'}catch(e){el.focus();el.select();el.setSelectionRange(0,el.value.length);$('diagnosticStatus').textContent='Automatisch kopiëren lukt niet. Kopieer de geselecteerde tekst of kies Download log.'}}
@@ -4873,6 +4963,8 @@ class Handler(BaseHTTPRequestHandler):
         if archive_id:
             return self.serve_archive_entry(archive_id.group(1),
                                             (q.get('download') or ['0'])[0] == '1')
+        if path == '/api/backup/daily':
+            return json_response(self, backup_status())
         if path == '/api/summary':
             period = (q.get('period') or ['month'])[0]
             finance_month = (q.get('finance_month') or [None])[0]
@@ -5080,6 +5172,8 @@ class Handler(BaseHTTPRequestHandler):
                 return json_response(self, {'receipt': scan_receipt(str(payload.get('image_data_url') or ''))})
             if path == '/api/backup/pdf':
                 return json_response(self, archive_pdf(payload))
+            if path == '/api/backup/daily':
+                return json_response(self, start_daily(payload.get('mode')))
             if path == '/api/backup/run':
                 return json_response(self, run_drive_backup())
             ma = re.fullmatch(r'/api/assistant/(\d+)/confirm', path)

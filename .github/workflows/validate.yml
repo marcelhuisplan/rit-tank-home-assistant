@@ -1,4 +1,4 @@
-name: Rit en Tank 34.11
+name: Rit en Tank 34.12
 on:
   pull_request:
     branches: [main]
@@ -14,7 +14,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 2ccca27935a39c59a18491051b227a65202ab833
+          ref: 572a14e08cae4d7ca699f36b0a454e429ed57c93
           path: legacy
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -40,7 +40,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: iPhone-34.11
+          name: iPhone-34.12
           path: proof/
   docker:
     runs-on: ubuntu-latest
@@ -49,5 +49,5 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          docker build --build-arg BUILD_ARCH=amd64 --build-arg BUILD_VERSION=34.11 -t rit-test rit_tank
-          docker run --rm --entrypoint python rit-test -c "import app; assert app.APP_VERSION=='34.11'; app.init_db()"
+          docker build --build-arg BUILD_ARCH=amd64 --build-arg BUILD_VERSION=34.12 -t rit-test rit_tank
+          docker run --rm --entrypoint python rit-test -c "import app; assert app.APP_VERSION=='34.12'; app.init_db()"
