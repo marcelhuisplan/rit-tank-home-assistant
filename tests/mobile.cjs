@@ -102,7 +102,7 @@ async function run(browser, name, width, height, pwa, index) {
   assert.equal(await el('#fuelStation').inputValue(),'Teststation');
   await scan();
   await shot('koppelen');
-  await el('#fuelPrompt').getByText('Nee').click();
+  await el('#fuelPrompt').getByRole('button',{name:'Nee',exact:true}).click();
   assert.equal(await el('#fuelStation').inputValue(),'Teststation');
   assert.equal(await el('#scanStatus').innerText(),'');
   assert.equal(await el('#scanFuel').count(),0);
@@ -119,7 +119,7 @@ async function run(browser, name, width, height, pwa, index) {
   assert.equal(await rows.count(),before);
   if(index===0)await page.route('**/api/fuel',route=>route.fulfill({status:503,json:{error:'Testfout'}}),{times:1});
   await scan();
-  await el('#fuelPrompt').getByText('Ja').click();
+  await el('#fuelPrompt').getByRole('button',{name:'Ja',exact:true}).click();
   if(index===0){
     await page.getByText('Testfout',{exact:true}).waitFor();
     assert(await el('#fuelModal').isVisible());

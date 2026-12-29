@@ -1525,7 +1525,8 @@ def _daily_reports_worker() -> None:
         except Exception:
             print('Dagarchief kon niet worden bijgewerkt.',flush=True)
         now=now_local()
-        time.sleep(min(900, max(1, (23-now.hour)*3600+(59-now.minute)*60-now.second)) if now.hour!=23 or now.minute!=59 else 65)
+        until_archive = (23-now.hour)*3600+(59-now.minute)*60-now.second
+        time.sleep(min(900,until_archive) if until_archive>0 else 65)
 
 
 def _backup_worker() -> None:
@@ -2654,6 +2655,10 @@ def live_smart_insights(cycles: list[dict[str, Any]], settings: dict[str, Any],
         checks = oil_history.list_checks(con)
     now = now_local()
     oil = smart_insights.oil_guidance(entries, checks, odometer, now.date())
+    last_ok = next((c for c in checks if c['level_status']=='normal' and c['checked_on']<=now.date().isoformat()), None)
+    oil['last_ok_date'] = last_ok['checked_on'] if last_ok else None
+    oil['since_ok_km'] = (round(odometer-last_ok['odometer'],1)
+                          if last_ok and odometer is not None and odometer>=last_ok['odometer'] else None)
     oil['warning_label'] = oil_history.OIL_LEVEL_CHOICES.get(oil.get('warning_status'))
     try:
         rate = max(0.0, float(str(settings.get('km_reimbursement_rate', '0.25')).replace(',', '.')))
@@ -3038,7 +3043,6 @@ html{background:#06090b}body{background:radial-gradient(circle at 50% -12%,rgba(
 #fuelModal .fuel-input-error:empty{display:none}
 #fuelModal #fuelDate,#fuelModal #fuelStation,#fuelModal #fuelNote{min-height:56px;font-size:16px;background:#0e1216;color:white;border:1px solid #34404a;border-radius:14px;padding:12px}
 #fuelModal .fuel-date-next{width:100%;min-height:48px;margin-top:10px;touch-action:manipulation}
-#fuelModal #fuelSaveButton{min-height:58px}
 #fuelModal #fuelSaveButton{background:#c71e31;color:white;border:1px solid #ff6977;width:100%;min-height:58px;margin:12px 0;font-size:18px;font-weight:800;border-radius:16px}
 #fuelPrompt,#needReceipt{color:white;background:#162534;border:1px solid #6d9ed0;border-radius:20px;text-align:center;padding:24px}
 #fuelPrompt::backdrop,#needReceipt::backdrop{background:#000a}
